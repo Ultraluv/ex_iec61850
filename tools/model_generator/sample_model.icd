@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<SCL xmlns="http://www.iec.ch/61850/2003/SCL">
+  <Header id="sample_model" version="1.0"/>
+  <IED name="simpleIO">
+    <AccessPoint name="accessPoint1">
+      <Server>
+        <LDevice inst="GenericIO">
+          <LN0 lnClass="LLN0" inst="" lnType="LLN0_Type">
+            <DataSet name="Events">
+              <FCDA ldInst="GenericIO" lnClass="GGIO" lnInst="1" doName="SPCSO1" daName="stVal" fc="ST"/>
+              <FCDA ldInst="GenericIO" lnClass="GGIO" lnInst="1" doName="AnIn1" daName="mag.f" fc="MX"/>
+            </DataSet>
+            <ReportControl name="EventsRCB" rptID="simpleIOGenericIO/LLN0$RP$EventsRCB" datSet="Events" buffered="false" confRev="1"/>
+          </LN0>
+          <LN lnClass="GGIO" inst="1" lnType="GGIO_Type"/>
+        </LDevice>
+      </Server>
+    </AccessPoint>
+  </IED>
+  <DataTypeTemplates>
+    <LNodeType id="LLN0_Type" lnClass="LLN0">
+      <DO name="Mod" type="INC_Type"/>
+    </LNodeType>
+    <LNodeType id="GGIO_Type" lnClass="GGIO">
+      <DO name="AnIn1" type="MV_Type"/>
+      <DO name="SPCSO1" type="SPC_Type"/>
+    </LNodeType>
+    <DOType id="INC_Type" cdc="INC">
+      <DA name="stVal" bType="INT32" fc="ST"/>
+    </DOType>
+    <DOType id="MV_Type" cdc="MV">
+      <DA name="q" bType="Quality" fc="MX"/>
+      <DA name="t" bType="Timestamp" fc="MX"/>
+    </DOType>
+    <DOType id="SPC_Type" cdc="SPC">
+      <DA name="stVal" bType="BOOLEAN" fc="ST"/>
+      <DA name="ctlModel" bType="Enum" fc="CF"/>
+    </DOType>
+  </DataTypeTemplates>
+</SCL>

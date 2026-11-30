@@ -1,0 +1,10 @@
+# ExIEC61850
+_build/
+/cover/
+deps/
+doc/
+.fetch
+erl_crash.dump
+*.ez
+*.tar
+.elixir_ls/
