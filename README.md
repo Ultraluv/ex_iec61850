@@ -9,8 +9,7 @@ Add `ex_iec61850` and `telemetry` to your `mix.exs` dependencies:
 ```elixir
 def deps do
   [
-    {:ex_iec61850, path: "../ex_iec61850"},
-    {:telemetry, "~> 1.4"}
+    {:ex_iec61850, "~> 0.1.0"}
   ]
 end
 ```
