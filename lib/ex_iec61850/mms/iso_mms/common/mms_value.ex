@@ -80,7 +80,9 @@ defmodule ExIEC61850.Mms.IsoMms.Common.MmsValue do
     do: Enum.at(l, idx)
 
   def set_element(%__MODULE__{type: t, value: l} = v, idx, %__MODULE__{} = el)
-      when t in [:array, :structure], do: %{v | value: List.replace_at(l, idx, el)}
+      when t in [:array, :structure] do
+    %{v | value: List.replace_at(l, idx, el)}
+  end
 
   def to_boolean(%__MODULE__{type: :boolean, value: v}), do: v
   def to_integer(%__MODULE__{type: t, value: v}) when t in [:integer, :unsigned], do: v

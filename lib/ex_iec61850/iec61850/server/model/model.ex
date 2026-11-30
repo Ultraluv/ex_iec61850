@@ -171,12 +171,12 @@ defmodule ExIEC61850.IEC61850.Server.Model do
   defp find_in_node(%LogicalNode{data_objects: dos}, [n | r]),
     do: with(c when not is_nil(c) <- Enum.find(dos, &(&1.name == n)), do: find_in_node(c, r))
 
-  defp find_in_node(%DataObject{data_objects: dos, data_attributes: das}, [n | r]),
-    do:
-      with(
-        c when not is_nil(c) <- Enum.find(dos, &(&1.name == n)) || Enum.find(das, &(&1.name == n)),
-        do: find_in_node(c, r)
-      )
+  defp find_in_node(%DataObject{data_objects: dos, data_attributes: das}, [n | r]) do
+    case Enum.find(dos, &(&1.name == n)) || Enum.find(das, &(&1.name == n)) do
+      nil -> nil
+      c -> find_in_node(c, r)
+    end
+  end
 
   defp find_in_node(%DataAttribute{sub_attributes: subs}, [n | r]),
     do: with(c when not is_nil(c) <- Enum.find(subs, &(&1.name == n)), do: find_in_node(c, r))
