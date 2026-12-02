@@ -16,17 +16,60 @@ defmodule ExIEC61850.Mms.IsoClient.IsoClientConnection do
   @spec connect(IsoConnectionParameters.t(), binary(), non_neg_integer()) ::
           {:ok, t(), binary()} | {:error, term()}
   def connect(%IsoConnectionParameters{} = params, mms_init_req, timeout \\ 10_000) do
-    transport = if params.tls_options, do: :ssl, else: :gen_tcp
-    char_host = String.to_charlist(params.hostname)
-    tcp_opts = [:binary, active: false, packet: :raw]
+    case connect_with_stage(params, mms_init_req, timeout) do
+      {:error, _stage, reason} -> {:error, reason}
+      result -> result
+    end
+  end
 
-    conn_res =
-      if transport == :ssl,
-        do: :ssl.connect(char_host, params.tcp_port, tcp_opts ++ params.tls_options, timeout),
-        else: :gen_tcp.connect(char_host, params.tcp_port, tcp_opts, timeout)
+  @doc false
+  def connect_with_stage(params, mms_init_req, timeout) do
+    host = String.to_charlist(params.hostname)
 
-    with {:ok, sock} <- conn_res,
-         :ok <-
+    with {:ok, sock} <- connect_tcp(host, params.tcp_port, params.tls_options, timeout) do
+      transport = if params.tls_options, do: :ssl, else: :gen_tcp
+      iso = %__MODULE__{socket: sock, transport: transport, params: params}
+
+      case associate(iso, mms_init_req, timeout) do
+        {:ok, mms_resp} ->
+          {:ok, iso, mms_resp}
+
+        {:error, reason} ->
+          close(iso)
+          {:error, :iso_association, reason}
+      end
+    end
+  end
+
+  defp connect_tcp(host, port, tls_options, timeout) do
+    case :gen_tcp.connect(host, port, [:binary, active: false, packet: :raw], timeout) do
+      {:ok, sock} when is_nil(tls_options) ->
+        {:ok, sock}
+
+      {:ok, sock} ->
+        tls_options =
+          Keyword.put_new(
+            tls_options,
+            :server_name_indication,
+            :string.trim(host, :trailing, ~c".")
+          )
+
+        case :ssl.connect(sock, tls_options, timeout) do
+          {:ok, ssl_sock} ->
+            {:ok, ssl_sock}
+
+          {:error, reason} ->
+            :gen_tcp.close(sock)
+            {:error, :tls, reason}
+        end
+
+      {:error, reason} ->
+        {:error, :tcp, reason}
+    end
+  end
+
+  defp associate(%{socket: sock, transport: transport, params: params}, mms_init_req, timeout) do
+    with :ok <-
            send_raw(
              sock,
              transport,
@@ -52,14 +95,13 @@ defmodule ExIEC61850.Mms.IsoClient.IsoClientConnection do
          {:ok, %{type: :dt, payload: ac_spdu}} <- Cotp.decode(ac_tpkt),
          {:ok, %{type: :accept, user_data: ac_ppdu}} <- IsoSession.decode(ac_spdu),
          {:ok, %{payload: aare_bin}} <- IsoPresentation.decode_user_data(ac_ppdu),
-         {:ok, %{type: :aare, result: result, mms_payload: mms_resp}} <- Acse.decode(aare_bin) do
-      if result == 0 do
-        set_active(sock, transport, :once)
-        {:ok, %__MODULE__{socket: sock, transport: transport, params: params}, mms_resp}
-      else
-        if transport == :ssl, do: :ssl.close(sock), else: :gen_tcp.close(sock)
-        {:error, :authentication_failed}
-      end
+         {:ok, %{type: :aare, result: result, mms_payload: mms_resp}} <- Acse.decode(aare_bin),
+         :ok <- if(result == 0, do: :ok, else: {:error, :authentication_failed}),
+         :ok <- set_active(sock, transport, :once) do
+      {:ok, mms_resp}
+    else
+      {:error, _} = error -> error
+      _ -> {:error, :invalid_association_response}
     end
   end
 

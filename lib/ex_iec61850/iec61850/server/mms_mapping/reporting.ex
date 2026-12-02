@@ -18,6 +18,8 @@ defmodule ExIEC61850.IEC61850.Server.MmsMapping.Reporting do
       :data_set_name,
       :client_id,
       buffered?: false,
+      armed?: false,
+      overflow?: false,
       rpt_ena: false,
       resv: false,
       conf_rev: 1,
@@ -72,9 +74,20 @@ defmodule ExIEC61850.IEC61850.Server.MmsMapping.Reporting do
 
   def write_rcb(rcbs, ref, %MmsValue{} = val, cid, model, values) do
     case resolve(rcbs, ref) do
-      {nil, _} -> {{:error, 10}, rcbs, []}
-      {_, nil} -> {{:error, 9}, rcbs, []}
-      {i, attr} -> write_attr(i, rcbs, attr, val, cid, model, values)
+      {nil, _} ->
+        {{:error, 10}, rcbs, []}
+
+      {_, nil} ->
+        {{:error, 9}, rcbs, []}
+
+      {i, attr} ->
+        {result, _, _} = update = write_attr(i, rcbs, attr, val, cid, model, values)
+
+        if attr == "EntryID" do
+          report_event(i, :cursor, %{count: 1}, Telemetry.outcome(result))
+        end
+
+        update
     end
   end
 
@@ -87,7 +100,7 @@ defmodule ExIEC61850.IEC61850.Server.MmsMapping.Reporting do
       end
 
     Enum.reduce(rcbs, {rcbs, []}, fn {ref, inst}, {acc_r, acc_p} ->
-      if inst.rpt_ena and (inst.trg_ops &&& bit) != 0 do
+      if (inst.rpt_ena or (inst.buffered? and inst.armed?)) and (inst.trg_ops &&& bit) != 0 do
         case find_ds(model, inst.data_set_name) do
           nil ->
             {acc_r, acc_p}
@@ -111,7 +124,12 @@ defmodule ExIEC61850.IEC61850.Server.MmsMapping.Reporting do
                 reason: reason
               })
 
-              {Map.put(acc_r, ref, upd), acc_p ++ [{upd.client_id || :all, rpt}]}
+              reports =
+                if upd.rpt_ena,
+                  do: acc_p ++ [delivery(upd, upd.client_id || :all, rpt)],
+                  else: acc_p
+
+              {Map.put(acc_r, ref, upd), reports}
             end
         end
       else
@@ -130,7 +148,7 @@ defmodule ExIEC61850.IEC61850.Server.MmsMapping.Reporting do
           ds ->
             idxs = if ds.entries == [], do: [], else: Enum.to_list(0..(length(ds.entries) - 1))
             {upd, rpt} = build_report(inst, ds, idxs, TriggerOptions.integrity(), values)
-            {Map.put(rcbs, ref, upd), [{upd.client_id || :all, rpt}]}
+            {Map.put(rcbs, ref, upd), [delivery(upd, upd.client_id || :all, rpt)]}
         end
 
       _ ->
@@ -139,18 +157,15 @@ defmodule ExIEC61850.IEC61850.Server.MmsMapping.Reporting do
   end
 
   defp write_attr(inst, rcbs, "RptEna", %MmsValue{type: :boolean, value: ena}, cid, _, _) do
-    replay =
-      if ena and inst.buffered? and inst.buffer != [] do
-        inst.buffer
-        |> Enum.drop_while(fn {eid, _} -> eid <= inst.entry_id end)
-        |> Enum.map(fn {_, v} -> {cid, v} end)
-      else
-        []
-      end
+    replay = if ena and inst.buffered?, do: select_replay(inst, cid), else: []
 
     {:ok,
-     Map.put(rcbs, inst.rcb_ref, %{inst | rpt_ena: ena, client_id: if(ena, do: cid, else: nil)}),
-     replay}
+     Map.put(rcbs, inst.rcb_ref, %{
+       inst
+       | rpt_ena: ena,
+         armed?: inst.armed? or ena,
+         client_id: if(ena, do: cid, else: nil)
+     }), replay}
   end
 
   defp write_attr(inst, rcbs, "GI", %MmsValue{type: :boolean, value: true}, cid, model, values) do
@@ -162,7 +177,7 @@ defmodule ExIEC61850.IEC61850.Server.MmsMapping.Reporting do
         ds ->
           idxs = if ds.entries == [], do: [], else: Enum.to_list(0..(length(ds.entries) - 1))
           {upd, rpt} = build_report(inst, ds, idxs, TriggerOptions.gi(), values)
-          {:ok, Map.put(rcbs, inst.rcb_ref, upd), [{cid, rpt}]}
+          {:ok, Map.put(rcbs, inst.rcb_ref, upd), [delivery(upd, cid, rpt)]}
       end
     else
       {{:error, 9}, rcbs, []}
@@ -187,8 +202,10 @@ defmodule ExIEC61850.IEC61850.Server.MmsMapping.Reporting do
   defp write_attr(inst, rcbs, "BufTm", %MmsValue{value: v}, _, _, _),
     do: {:ok, Map.put(rcbs, inst.rcb_ref, %{inst | buf_tm: v}), []}
 
-  defp write_attr(inst, rcbs, "PurgeBuf", %MmsValue{type: :boolean, value: true}, _, _, _),
-    do: {:ok, Map.put(rcbs, inst.rcb_ref, %{inst | buffer: []}), []}
+  defp write_attr(inst, rcbs, "PurgeBuf", %MmsValue{type: :boolean, value: true}, _, _, _) do
+    report_event(inst, :buffer_cleared, %{count: 1, cleared_count: length(inst.buffer)}, %{})
+    {:ok, Map.put(rcbs, inst.rcb_ref, %{inst | buffer: [], overflow?: false}), []}
+  end
 
   defp write_attr(inst, rcbs, "Resv", %MmsValue{type: :boolean, value: r}, cid, _, _),
     do:
@@ -199,10 +216,79 @@ defmodule ExIEC61850.IEC61850.Server.MmsMapping.Reporting do
            client_id: if(r, do: cid, else: inst.client_id)
        }), []}
 
-  defp write_attr(inst, rcbs, "EntryID", %MmsValue{value: e}, _, _, _),
-    do: {:ok, Map.put(rcbs, inst.rcb_ref, %{inst | entry_id: e}), []}
+  defp write_attr(
+         %ReportInstance{buffered?: true, rpt_ena: false} = inst,
+         rcbs,
+         "EntryID",
+         %MmsValue{type: :octet_string, value: e},
+         _,
+         _,
+         _
+       ) do
+    if e == <<0::64>> or Enum.any?(inst.buffer, fn {entry, _} -> entry == e end) do
+      {:ok, Map.put(rcbs, inst.rcb_ref, %{inst | entry_id: e}), []}
+    else
+      {{:error, 11}, rcbs, []}
+    end
+  end
 
   defp write_attr(_, rcbs, _, _, _, _, _), do: {{:error, 9}, rcbs, []}
+
+  defp select_replay(inst, cid) do
+    replay_id = make_ref()
+    cursor = if inst.entry_id == <<0::64>>, do: :oldest, else: :entry_id
+    selected = Enum.drop_while(inst.buffer, fn {eid, _} -> eid <= inst.entry_id end)
+
+    first_overflow? =
+      case selected do
+        [{_, [_, %MmsValue{value: options} | _]} | _] ->
+          cursor == :oldest and inst.overflow? and
+            (options &&& ReportOptions.buffer_overflow()) != 0
+
+        [] ->
+          false
+      end
+
+    report_event(
+      inst,
+      :replay_selected,
+      %{count: 1, buffer_depth: length(inst.buffer), replay_count: length(selected)},
+      %{
+        replay_id: replay_id,
+        cursor: cursor,
+        first_overflow: first_overflow?
+      }
+    )
+
+    selected
+    |> Enum.with_index()
+    |> Enum.map(fn {{eid, values}, index} ->
+      payload = if index == 0 and first_overflow?, do: mark_overflow(values), else: values
+
+      delivery(inst, cid, payload, %{
+        delivery: :replay,
+        replay_id: replay_id,
+        entry_id: eid,
+        seq_num: nil
+      })
+    end)
+  end
+
+  defp delivery(inst, target, values, metadata \\ %{}) do
+    {target, values,
+     Map.merge(
+       %{rcb_ref: inst.rcb_ref, rpt_id: inst.rpt_id, delivery: :live, seq_num: inst.sq_num},
+       metadata
+     )}
+  end
+
+  defp report_event(inst, event, measurements, metadata) do
+    Telemetry.execute(
+      [:ex_iec61850, :server, :report, event],
+      measurements,
+      Map.merge(%{rcb_ref: inst.rcb_ref, rpt_id: inst.rpt_id, buffered: inst.buffered?}, metadata)
+    )
+  end
 
   defp read_attr(i, "RptID"), do: {:ok, MmsValue.new_visible_string(i.rpt_id)}
   defp read_attr(i, "RptEna"), do: {:ok, MmsValue.new_boolean(i.rpt_ena)}
@@ -262,6 +348,11 @@ defmodule ExIEC61850.IEC61850.Server.MmsMapping.Reporting do
         else: hdr
 
     hdr =
+      if inst.buffered? and (inst.opt_flds &&& ReportOptions.buffer_overflow()) != 0,
+        do: hdr ++ [MmsValue.new_boolean(false)],
+        else: hdr
+
+    hdr =
       if inst.buffered? and (inst.opt_flds &&& ReportOptions.entry_id()) != 0,
         do: hdr ++ [MmsValue.new_octet_string(eid)],
         else: hdr
@@ -286,12 +377,41 @@ defmodule ExIEC61850.IEC61850.Server.MmsMapping.Reporting do
     payload = hdr ++ inc ++ refs ++ data_vals ++ reasons
     upd = %{inst | sq_num: sq, entry_id: eid, next_entry_seq: inst.next_entry_seq + 1}
 
-    upd =
-      if inst.buffered?,
-        do: %{upd | buffer: (upd.buffer ++ [{eid, payload}]) |> Enum.take(-100)},
-        else: upd
+    report_event(inst, :generated, %{count: 1, member_count: length(idxs)}, %{
+      seq_num: sq,
+      entry_id: if(inst.buffered?, do: eid),
+      trigger: reason_bit,
+      enabled: inst.rpt_ena
+    })
 
-    {upd, payload}
+    {buffer_report(upd, eid, payload), payload}
+  end
+
+  defp buffer_report(%ReportInstance{buffered?: false} = inst, _eid, _payload), do: inst
+
+  defp buffer_report(inst, eid, payload) do
+    previous_depth = length(inst.buffer)
+    buffer = Enum.take(inst.buffer ++ [{eid, payload}], -100)
+    depth = length(buffer)
+    evicted = previous_depth + 1 - depth
+
+    report_event(inst, :buffered, %{count: 1, buffer_depth: depth}, %{entry_id: eid})
+
+    if evicted > 0 do
+      report_event(inst, :evicted, %{count: evicted, buffer_depth: depth}, %{})
+    end
+
+    %{inst | buffer: buffer, overflow?: inst.overflow? or evicted > 0}
+  end
+
+  defp mark_overflow([_, %MmsValue{value: options} | _] = payload) do
+    if (options &&& ReportOptions.buffer_overflow()) != 0 do
+      preceding = [ReportOptions.seq_num(), ReportOptions.time_stamp(), ReportOptions.data_set()]
+      index = 2 + Enum.count(preceding, &((options &&& &1) != 0))
+      List.replace_at(payload, index, MmsValue.new_boolean(true))
+    else
+      payload
+    end
   end
 
   defp resolve(rcbs, ref) do

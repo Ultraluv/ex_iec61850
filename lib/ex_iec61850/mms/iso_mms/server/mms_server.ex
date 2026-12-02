@@ -44,9 +44,9 @@ defmodule ExIEC61850.Mms.IsoMms.Server.MmsServer do
   def is_running(pid), do: IsoServer.is_running(pid)
   def get_open_connections_count(pid), do: IsoServer.open_connections_count(pid)
 
-  def send_information_report(pid, target, var_list_name, values) do
+  def send_information_report(pid, target, var_list_name, values, metadata \\ nil) do
     pdu = MmsInformationReport.encode(var_list_name, values)
-    IsoServer.send_unconfirmed(pid, target, pdu)
+    IsoServer.send_unconfirmed(pid, target, pdu, metadata)
   end
 
   @doc false

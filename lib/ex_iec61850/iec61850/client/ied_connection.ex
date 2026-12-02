@@ -1,7 +1,7 @@
 defmodule ExIEC61850.IEC61850.Client.IedConnection do
   @moduledoc "IEC 61850 client connection API (sync and async ACSI services)."
 
-  alias ExIEC61850.IEC61850.Client.{ClientDataSet, ClientReport, ClientReportControl}
+  alias ExIEC61850.IEC61850.Client.{ClientDataSet, ClientReportControl}
   alias ExIEC61850.IEC61850.Common.FunctionalConstraint
   alias ExIEC61850.Mms.IsoCommon.IsoConnectionParameters
   alias ExIEC61850.Mms.IsoMms.Client.MmsClientConnection
@@ -14,10 +14,14 @@ defmodule ExIEC61850.IEC61850.Client.IedConnection do
     do: MmsClientConnection.create(params: params)
 
   def connect(conn, host, port \\ 102) do
-    Telemetry.span([:ex_iec61850, :client, :connect], %{hostname: host, port: port}, fn ->
-      res = MmsClientConnection.connect(conn, host, port)
-      {res, %{hostname: host, port: port, result: res}}
-    end)
+    Telemetry.span(
+      [:ex_iec61850, :client, :connect],
+      %{hostname: host, port: port, connection_id: conn},
+      fn ->
+        res = MmsClientConnection.connect(conn, host, port)
+        {res, %{hostname: host, port: port, connection_id: conn, result: res}}
+      end
+    )
   end
 
   def close(conn), do: MmsClientConnection.close(conn)
@@ -28,14 +32,14 @@ defmodule ExIEC61850.IEC61850.Client.IedConnection do
 
   def get_logical_device_list(conn),
     do:
-      with_req(:get_logical_device_list, %{}, fn ->
+      with_req(conn, :get_logical_device_list, %{}, fn ->
         MmsClientConnection.get_name_list(conn, 9, :vmd)
       end)
 
   def get_server_directory(conn, _files \\ false), do: get_logical_device_list(conn)
 
   def get_logical_device_directory(conn, ld_name) do
-    with_req(:get_logical_device_directory, %{ld_name: ld_name}, fn ->
+    with_req(conn, :get_logical_device_directory, %{ld_name: ld_name}, fn ->
       case MmsClientConnection.get_name_list(conn, 0, {:domain, ld_name}) do
         {:ok, names} -> {:ok, names |> Enum.reject(&String.contains?(&1, "$")) |> Enum.uniq()}
         err -> err
@@ -47,7 +51,7 @@ defmodule ExIEC61850.IEC61850.Client.IedConnection do
     {dom, ln} = split_ref(ln_ref)
     cls = if acsi_class == :data_set, do: 2, else: 0
 
-    with_req(:get_logical_node_directory, %{ln_ref: ln_ref}, fn ->
+    with_req(conn, :get_logical_node_directory, %{ln_ref: ln_ref}, fn ->
       case MmsClientConnection.get_name_list(conn, cls, {:domain, dom}) do
         {:ok, names} ->
           {:ok,
@@ -64,7 +68,7 @@ defmodule ExIEC61850.IEC61850.Client.IedConnection do
   def read_object(conn, ref, fc) do
     {dom, item} = to_mms_ref(ref, fc)
 
-    with_req(:read_object, %{object_ref: ref, fc: fc}, fn ->
+    with_req(conn, :read_object, %{object_ref: ref, fc: fc}, fn ->
       MmsClientConnection.read_value(conn, dom, item)
     end)
   end
@@ -85,7 +89,7 @@ defmodule ExIEC61850.IEC61850.Client.IedConnection do
   def write_object(conn, ref, fc, %MmsValue{} = val) do
     {dom, item} = to_mms_ref(ref, fc)
 
-    with_req(:write_object, %{object_ref: ref, fc: fc}, fn ->
+    with_req(conn, :write_object, %{object_ref: ref, fc: fc}, fn ->
       MmsClientConnection.write_value(conn, dom, item, val)
     end)
   end
@@ -107,7 +111,7 @@ defmodule ExIEC61850.IEC61850.Client.IedConnection do
   def read_data_set_values(conn, ds_ref) do
     {dom, item} = split_ref(ds_ref)
 
-    with_req(:read_data_set_values, %{ds_ref: ds_ref}, fn ->
+    with_req(conn, :read_data_set_values, %{ds_ref: ds_ref}, fn ->
       case MmsClientConnection.read_variable_list_values(
              conn,
              dom,
@@ -147,7 +151,7 @@ defmodule ExIEC61850.IEC61850.Client.IedConnection do
   def get_data_set_directory(conn, ds_ref) do
     {dom, item} = split_ref(ds_ref)
 
-    with_req(:get_data_set_directory, %{ds_ref: ds_ref}, fn ->
+    with_req(conn, :get_data_set_directory, %{ds_ref: ds_ref}, fn ->
       case MmsClientConnection.get_named_variable_list_attributes(
              conn,
              dom,
@@ -183,25 +187,27 @@ defmodule ExIEC61850.IEC61850.Client.IedConnection do
 
     clean = rcb_ref |> String.replace(".BR.", ".") |> String.replace(".RP.", ".")
 
-    with {:ok, %MmsValue{type: :structure, value: items}} <- read_object(conn, clean, fc) do
-      base = existing || %ClientReportControl{object_reference: rcb_ref, buffered?: fc == :br}
+    with_rcb(conn, %{operation: :read, rcb_reference: rcb_ref, mode: fc}, fn ->
+      with {:ok, %MmsValue{type: :structure, value: items}} <- read_object(conn, clean, fc) do
+        base = existing || %ClientReportControl{object_reference: rcb_ref, buffered?: fc == :br}
 
-      {:ok,
-       %{
-         base
-         | rpt_id: s_val(items, 0, base.rpt_id),
-           rpt_ena: s_val(items, 1, base.rpt_ena),
-           resv: s_val(items, 2, base.resv),
-           data_set_reference: s_val(items, 3, base.data_set_reference),
-           conf_rev: s_val(items, 4, base.conf_rev),
-           opt_flds: s_val(items, 5, base.opt_flds),
-           buf_tm: s_val(items, 6, base.buf_tm),
-           sq_num: s_val(items, 7, base.sq_num),
-           trg_ops: s_val(items, 8, base.trg_ops),
-           intg_pd: s_val(items, 9, base.intg_pd),
-           gi: s_val(items, 10, base.gi)
-       }}
-    end
+        {:ok,
+         %{
+           base
+           | rpt_id: s_val(items, 0, base.rpt_id),
+             rpt_ena: s_val(items, 1, base.rpt_ena),
+             resv: s_val(items, 2, base.resv),
+             data_set_reference: s_val(items, 3, base.data_set_reference),
+             conf_rev: s_val(items, 4, base.conf_rev),
+             opt_flds: s_val(items, 5, base.opt_flds),
+             buf_tm: s_val(items, 6, base.buf_tm),
+             sq_num: s_val(items, 7, base.sq_num),
+             trg_ops: s_val(items, 8, base.trg_ops),
+             intg_pd: s_val(items, 9, base.intg_pd),
+             gi: s_val(items, 10, base.gi)
+         }}
+      end
+    end)
   end
 
   def set_rcb_values(conn, %ClientReportControl{} = rcb, elements, _single? \\ true) do
@@ -209,41 +215,50 @@ defmodule ExIEC61850.IEC61850.Client.IedConnection do
     base = rcb.object_reference |> String.replace(".BR.", ".") |> String.replace(".RP.", ".")
 
     Enum.reduce_while(elements, :ok, fn elem, :ok ->
+      metadata = %{
+        operation: :write,
+        rcb_reference: rcb.object_reference,
+        mode: fc,
+        attribute: elem
+      }
+
       res =
-        case elem do
-          :rpt_ena ->
-            write_boolean_value(conn, "#{base}.RptEna", fc, rcb.rpt_ena)
+        with_rcb(conn, metadata, fn ->
+          case elem do
+            :rpt_ena ->
+              write_boolean_value(conn, "#{base}.RptEna", fc, rcb.rpt_ena)
 
-          :resv ->
-            write_boolean_value(conn, "#{base}.Resv", fc, rcb.resv)
+            :resv ->
+              write_boolean_value(conn, "#{base}.Resv", fc, rcb.resv)
 
-          :data_set ->
-            write_visible_string_value(conn, "#{base}.DatSet", fc, rcb.data_set_reference)
+            :data_set ->
+              write_visible_string_value(conn, "#{base}.DatSet", fc, rcb.data_set_reference)
 
-          :opt_flds ->
-            write_object(conn, "#{base}.OptFlds", fc, MmsValue.new_bit_string(10, rcb.opt_flds))
+            :opt_flds ->
+              write_object(conn, "#{base}.OptFlds", fc, MmsValue.new_bit_string(10, rcb.opt_flds))
 
-          :buf_tm ->
-            write_object(conn, "#{base}.BufTm", fc, MmsValue.new_unsigned(rcb.buf_tm))
+            :buf_tm ->
+              write_object(conn, "#{base}.BufTm", fc, MmsValue.new_unsigned(rcb.buf_tm))
 
-          :trg_ops ->
-            write_object(conn, "#{base}.TrgOps", fc, MmsValue.new_bit_string(6, rcb.trg_ops))
+            :trg_ops ->
+              write_object(conn, "#{base}.TrgOps", fc, MmsValue.new_bit_string(6, rcb.trg_ops))
 
-          :intg_pd ->
-            write_object(conn, "#{base}.IntgPd", fc, MmsValue.new_unsigned(rcb.intg_pd))
+            :intg_pd ->
+              write_object(conn, "#{base}.IntgPd", fc, MmsValue.new_unsigned(rcb.intg_pd))
 
-          :gi ->
-            write_boolean_value(conn, "#{base}.GI", fc, rcb.gi)
+            :gi ->
+              write_boolean_value(conn, "#{base}.GI", fc, rcb.gi)
 
-          :purge_buf ->
-            write_boolean_value(conn, "#{base}.PurgeBuf", fc, rcb.purge_buf)
+            :purge_buf ->
+              write_boolean_value(conn, "#{base}.PurgeBuf", fc, rcb.purge_buf)
 
-          :entry_id ->
-            write_octet_string_value(conn, "#{base}.EntryID", fc, rcb.entry_id)
+            :entry_id ->
+              write_octet_string_value(conn, "#{base}.EntryID", fc, rcb.entry_id)
 
-          _ ->
-            :ok
-        end
+            _ ->
+              :ok
+          end
+        end)
 
       case res do
         :ok -> {:cont, :ok}
@@ -252,23 +267,22 @@ defmodule ExIEC61850.IEC61850.Client.IedConnection do
     end)
   end
 
-  def install_report_handler(conn, rcb_ref, _rpt_id, handler) when is_function(handler, 1) do
-    MmsClientConnection.set_report_handler(conn, fn values ->
-      unwrapped =
-        Enum.map(values, fn
-          {:ok, v} -> v
-          v -> v
-        end)
+  def install_report_handler(conn, rcb_ref, rpt_id, handler) when is_function(handler, 1) do
+    id = rpt_id || default_report_id(conn, rcb_ref)
 
-      rpt = ClientReport.from_mms_values(rcb_ref, unwrapped)
-
-      Telemetry.execute([:ex_iec61850, :client, :report, :received], %{count: 1}, %{
-        rcb_reference: rcb_ref,
-        rpt_id: rpt.rpt_id
-      })
-
-      handler.(rpt)
+    MmsClientConnection.register_report_handler(conn, id, rcb_ref, fn _values, report ->
+      handler.(report)
     end)
+  end
+
+  def uninstall_report_handler(conn, rcb_ref),
+    do: MmsClientConnection.unregister_report_handler(conn, rcb_ref)
+
+  defp default_report_id(conn, rcb_ref) do
+    case get_rcb_values(conn, rcb_ref) do
+      {:ok, %{rpt_id: id}} when is_binary(id) and byte_size(id) > 0 -> id
+      _ -> String.replace(rcb_ref, ".", "$")
+    end
   end
 
   def trigger_gi_report(conn, rcb_ref, fc \\ :rp),
@@ -297,7 +311,7 @@ defmodule ExIEC61850.IEC61850.Client.IedConnection do
     do: write_boolean_value(conn, "#{ref}.CnfEdit", :sp, true)
 
   def get_file_directory(conn, dir \\ "") do
-    with_req(:get_file_directory, %{directory_name: dir}, fn ->
+    with_req(conn, :get_file_directory, %{directory_name: dir}, fn ->
       case MmsClientConnection.file_directory(conn, dir) do
         {:ok, %{entries: entries}} -> {:ok, entries}
         err -> err
@@ -306,7 +320,7 @@ defmodule ExIEC61850.IEC61850.Client.IedConnection do
   end
 
   def get_file(conn, file_name) do
-    with_req(:get_file, %{file_name: file_name}, fn ->
+    with_req(conn, :get_file, %{file_name: file_name}, fn ->
       with {:ok, %{frsm_id: id}} <- MmsClientConnection.file_open(conn, file_name, 0) do
         res = read_chunks(conn, id, <<>>)
         _ = MmsClientConnection.file_close(conn, id)
@@ -317,20 +331,20 @@ defmodule ExIEC61850.IEC61850.Client.IedConnection do
 
   def delete_file(conn, file_name),
     do:
-      with_req(:delete_file, %{file_name: file_name}, fn ->
+      with_req(conn, :delete_file, %{file_name: file_name}, fn ->
         MmsClientConnection.file_delete(conn, file_name)
       end)
 
   def set_file(conn, src, dst),
     do:
-      with_req(:set_file, %{source_file: src, destination_file: dst}, fn ->
+      with_req(conn, :set_file, %{source_file: src, destination_file: dst}, fn ->
         MmsClientConnection.obtain_file(conn, src, dst)
       end)
 
   def query_log_by_time(conn, log_ref, start_ms, end_ms) do
     {dom, item} = split_ref(log_ref)
 
-    with_req(:query_log_by_time, %{log_ref: log_ref}, fn ->
+    with_req(conn, :query_log_by_time, %{log_ref: log_ref}, fn ->
       case MmsClientConnection.read_journal(conn, dom, String.replace(item, ".", "$"), %{
              start_time_ms: start_ms,
              end_time_ms: end_ms
@@ -344,7 +358,7 @@ defmodule ExIEC61850.IEC61850.Client.IedConnection do
   def query_log_after(conn, log_ref, start_ms, after_id) do
     {dom, item} = split_ref(log_ref)
 
-    with_req(:query_log_after, %{log_ref: log_ref}, fn ->
+    with_req(conn, :query_log_after, %{log_ref: log_ref}, fn ->
       case MmsClientConnection.read_journal(conn, dom, String.replace(item, ".", "$"), %{
              start_time_ms: start_ms,
              after_entry_id: <<after_id::unsigned-big-64>>
@@ -435,10 +449,34 @@ defmodule ExIEC61850.IEC61850.Client.IedConnection do
     end
   end
 
-  defp with_req(op, meta, fun) do
-    Telemetry.span([:ex_iec61850, :client, :request], Map.put(meta, :operation, op), fn ->
-      {fun.(), Map.put(meta, :operation, op)}
+  defp with_req(conn, op, meta, fun) do
+    metadata = Map.merge(meta, %{operation: op, connection_id: conn})
+
+    Telemetry.span([:ex_iec61850, :client, :request], metadata, fn ->
+      result = fun.()
+      {result, Map.merge(metadata, Telemetry.outcome(result))}
     end)
+  end
+
+  defp with_rcb(conn, metadata, fun) do
+    connection = MmsClientConnection.get_connection_metadata(conn)
+    started = System.monotonic_time()
+    result = fun.()
+
+    outcome =
+      case {metadata.operation, result} do
+        {:read, {:ok, %ClientReportControl{}}} -> %{result: :ok}
+        {:read, {:ok, _}} -> %{result: :unexpected_response}
+        _ -> Telemetry.outcome(result)
+      end
+
+    Telemetry.execute(
+      [:ex_iec61850, :client, :rcb, :result],
+      %{count: 1, duration: System.monotonic_time() - started},
+      connection |> Map.merge(metadata) |> Map.merge(outcome)
+    )
+
+    result
   end
 
   defp run_async(fun) do

@@ -6,6 +6,7 @@ defmodule ExIEC61850.Mms.IsoMms.Client.MmsClientConnection do
 
   use GenServer
 
+  alias ExIEC61850.IEC61850.Client.ClientReport
   alias ExIEC61850.Mms.Asn1.BerDecode
   alias ExIEC61850.Mms.IsoClient.IsoClientConnection
   alias ExIEC61850.Mms.IsoCommon.IsoConnectionParameters
@@ -26,11 +27,17 @@ defmodule ExIEC61850.Mms.IsoMms.Client.MmsClientConnection do
   alias ExIEC61850.Mms.IsoMms.Common.{MmsCommonMsg, MmsValue}
   alias ExIEC61850.Telemetry
 
+  @request_timeout 10_000
+  @late_response_limit 1024
+
   defstruct [
     :iso,
     :params,
     :report_handler,
     :closed_handler,
+    :session_id,
+    timed_out: MapSet.new(),
+    report_handlers: %{},
     state: :closed,
     invoke_id: 1,
     pending: %{},
@@ -43,8 +50,17 @@ defmodule ExIEC61850.Mms.IsoMms.Client.MmsClientConnection do
   def close(pid), do: GenServer.call(pid, :close)
   def get_state(pid), do: GenServer.call(pid, :get_state)
 
+  @doc false
+  def get_connection_metadata(pid), do: GenServer.call(pid, :connection_metadata)
+
   def set_report_handler(pid, fun) when is_function(fun, 1),
     do: GenServer.call(pid, {:set_report_handler, fun})
+
+  def register_report_handler(pid, rpt_id, rcb_ref, handler),
+    do: GenServer.call(pid, {:register_report_handler, rpt_id, rcb_ref, handler})
+
+  def unregister_report_handler(pid, rcb_ref),
+    do: GenServer.call(pid, {:unregister_report_handler, rcb_ref})
 
   def set_connection_closed_handler(pid, handler)
       when is_function(handler, 1) or is_tuple(handler) or is_nil(handler),
@@ -184,7 +200,12 @@ defmodule ExIEC61850.Mms.IsoMms.Client.MmsClientConnection do
       )
 
   defp call_svc(pid, svc, encoder_fn),
-    do: GenServer.call(pid, {:request, svc, encoder_fn}, 10_000)
+    do:
+      GenServer.call(
+        pid,
+        {:request, svc, encoder_fn, System.monotonic_time(:millisecond) + @request_timeout},
+        @request_timeout + 5_000
+      )
 
   @impl true
   def init(opts),
@@ -192,55 +213,120 @@ defmodule ExIEC61850.Mms.IsoMms.Client.MmsClientConnection do
 
   @impl true
   def handle_call({:connect, host, port}, _from, state) do
+    state = if state.iso, do: disconnect(state, :replaced), else: state
     params = %{state.params | hostname: host, tcp_port: port}
+    state = %{state | params: params, session_id: make_ref()}
+    started = System.monotonic_time()
 
-    with {:ok, iso, mms_init_resp} <-
-           IsoClientConnection.connect(
+    result =
+      case IsoClientConnection.connect_with_stage(
              params,
              MmsClientInitiate.encode_request(),
              state.connect_timeout
-           ),
-         {:ok, :initiate_response} <- MmsClientInitiate.decode_response(mms_init_resp) do
-      {:reply, :ok, %{state | iso: iso, params: params, state: :connected}}
-    else
-      {:error, reason} -> {:reply, {:error, reason}, %{state | state: :closed}}
-    end
+           ) do
+        {:ok, iso, response} ->
+          case MmsClientInitiate.decode_response(response) do
+            {:ok, :initiate_response} ->
+              {:ok, iso}
+
+            {:error, reason} ->
+              IsoClientConnection.close(iso)
+              {:error, :mms_initiate, reason}
+          end
+
+        error ->
+          error
+      end
+
+    {reply, state, outcome} =
+      case result do
+        {:ok, iso} ->
+          {:ok, %{state | iso: iso, state: :connected}, %{result: :ok, stage: :associated}}
+
+        {:error, stage, reason} ->
+          {{:error, reason}, state, %{result: :error, stage: stage, reason: reason}}
+      end
+
+    Telemetry.execute(
+      [:ex_iec61850, :client, :connection, :attempt],
+      %{duration: System.monotonic_time() - started},
+      Map.merge(connection_metadata(state), outcome)
+    )
+
+    {:reply, reply, state}
   end
 
-  def handle_call(:close, _from, %{iso: nil} = state),
-    do: {:reply, :ok, %{state | state: :closed}}
-
-  def handle_call(:close, _from, state) do
-    IsoClientConnection.close(state.iso)
-    {:reply, :ok, %{state | iso: nil, state: :closed, pending: %{}}}
-  end
+  def handle_call(:close, _from, state), do: {:reply, :ok, disconnect(state, :local_close)}
 
   def handle_call(:get_state, _from, state), do: {:reply, state.state, state}
 
   def handle_call({:set_report_handler, fun}, _from, state),
     do: {:reply, :ok, %{state | report_handler: fun}}
 
+  def handle_call({:register_report_handler, id, ref, handler}, _from, state) do
+    {result, handlers} =
+      case Map.get(state.report_handlers, id) do
+        {other, _} when other != ref ->
+          {{:error, :report_id_conflict}, state.report_handlers}
+
+        _ ->
+          handlers = remove_report_handler(state.report_handlers, ref)
+          {:ok, Map.put(handlers, id, {ref, handler})}
+      end
+
+    rcb_event(state, %{operation: :register, rcb_reference: ref, rpt_id: id}, result)
+    {:reply, result, %{state | report_handlers: handlers}}
+  end
+
+  def handle_call({:unregister_report_handler, ref}, _from, state) do
+    rcb_event(state, %{operation: :unregister, rcb_reference: ref}, :ok)
+    {:reply, :ok, %{state | report_handlers: remove_report_handler(state.report_handlers, ref)}}
+  end
+
   def handle_call({:set_closed_handler, fun}, _from, state),
     do: {:reply, :ok, %{state | closed_handler: fun}}
 
-  def handle_call({:request, _, _}, _from, %{state: s} = state) when s != :connected,
-    do: {:reply, {:error, :not_connected}, state}
+  def handle_call(:connection_metadata, _from, state),
+    do: {:reply, connection_metadata(state), state}
 
-  def handle_call({:request, svc, encoder_fn}, from, state) do
+  def handle_call({:request, svc, encoder_fn, deadline}, from, state) do
+    request = %{from: from, service: svc, started: System.monotonic_time()}
+    remaining = deadline - System.monotonic_time(:millisecond)
+
+    cond do
+      state.state != :connected ->
+        request_stop(state, nil, request, :not_connected, %{reason: :not_connected})
+        {:reply, {:error, :not_connected}, state}
+
+      remaining <= 0 ->
+        request_stop(state, nil, request, :timeout, %{reason: :timeout})
+        {:reply, {:error, :timeout}, state}
+
+      true ->
+        send_request(state, encoder_fn, request, remaining)
+    end
+  end
+
+  defp send_request(state, encoder_fn, request, remaining) do
     inv_id = state.invoke_id
+    state = %{state | invoke_id: inv_id + 1}
     pdu = encoder_fn.(inv_id)
+    timer = Process.send_after(self(), {:request_timeout, inv_id}, remaining)
 
     case IsoClientConnection.send_mms_payload(state.iso, pdu) do
       :ok ->
-        Telemetry.execute([:ex_iec61850, :mms, :pdu, :sent], %{bytes: byte_size(pdu)}, %{
-          service: svc,
-          invoke_id: inv_id
-        })
+        Telemetry.execute(
+          [:ex_iec61850, :mms, :pdu, :sent],
+          %{bytes: byte_size(pdu)},
+          Map.merge(connection_metadata(state), %{service: request.service, invoke_id: inv_id})
+        )
 
         {:noreply,
-         %{state | invoke_id: inv_id + 1, pending: Map.put(state.pending, inv_id, from)}}
+         %{state | pending: Map.put(state.pending, inv_id, Map.put(request, :timer, timer))}}
 
       {:error, reason} ->
+        Process.cancel_timer(timer)
+        request_stop(state, inv_id, request, :send_error, %{reason: reason})
         {:reply, {:error, reason}, state}
     end
   end
@@ -254,39 +340,107 @@ defmodule ExIEC61850.Mms.IsoMms.Client.MmsClientConnection do
 
   def handle_info({closed_tag, sock}, %{iso: %{socket: sock}} = state)
       when closed_tag in [:tcp_closed, :ssl_closed] do
-    notify_closed(state, :connection_lost)
-    {:noreply, %{state | iso: nil, state: :closed, pending: %{}}}
+    {:noreply, disconnect(state, :connection_lost)}
   end
 
   def handle_info({err_tag, sock, reason}, %{iso: %{socket: sock}} = state)
       when err_tag in [:tcp_error, :ssl_error] do
-    notify_closed(state, reason)
-    {:noreply, %{state | iso: nil, state: :closed, pending: %{}}}
+    {:noreply, disconnect(state, reason)}
   end
+
+  def handle_info({:request_timeout, inv_id}, state) do
+    case Map.pop(state.pending, inv_id) do
+      {nil, _} ->
+        {:noreply, state}
+
+      {request, pending} ->
+        request_stop(state, inv_id, request, :timeout, %{reason: :timeout})
+        GenServer.reply(request.from, {:error, :timeout})
+        expired = MapSet.put(state.timed_out, inv_id)
+
+        expired =
+          if MapSet.size(expired) > @late_response_limit,
+            do: MapSet.delete(expired, Enum.min(expired)),
+            else: expired
+
+        {:noreply, %{state | pending: pending, timed_out: expired}}
+    end
+  end
+
+  def handle_info(message, state)
+      when is_tuple(message) and
+             elem(message, 0) in [:tcp, :ssl, :tcp_closed, :ssl_closed, :tcp_error, :ssl_error],
+      do: {:noreply, state}
 
   @impl true
   def code_change(_old_vsn, state, _extra), do: {:ok, state}
 
-  defp notify_closed(state, reason) do
-    Enum.each(state.pending, fn {_id, from} -> GenServer.reply(from, {:error, reason}) end)
+  defp connection_metadata(state) do
+    %{
+      connection_id: self(),
+      session_id: state.session_id,
+      transport: if(state.params.tls_options, do: :tls, else: :tcp)
+    }
+  end
 
-    Telemetry.execute([:ex_iec61850, :client, :connection, :closed], %{count: 1}, %{
-      reason: reason
-    })
+  defp disconnect(%{iso: nil} = state, _reason), do: state
 
-    case state.closed_handler do
-      {mod, fun, extra} -> apply(mod, fun, [reason | extra])
-      fun when is_function(fun, 1) -> fun.(reason)
-      _ -> :ok
+  defp disconnect(state, reason) do
+    IsoClientConnection.close(state.iso)
+
+    Enum.each(state.pending, fn {id, request} ->
+      complete_request(state, id, request, {:error, reason}, :disconnected, %{reason: reason})
+    end)
+
+    Telemetry.execute(
+      [:ex_iec61850, :client, :connection, :closed],
+      %{count: 1, pending_count: map_size(state.pending)},
+      Map.put(connection_metadata(state), :reason, reason)
+    )
+
+    unless reason in [:local_close, :replaced] do
+      case state.closed_handler do
+        {mod, fun, extra} -> apply(mod, fun, [reason | extra])
+        fun when is_function(fun, 1) -> fun.(reason)
+        _ -> :ok
+      end
     end
+
+    %{state | iso: nil, state: :closed, pending: %{}, timed_out: MapSet.new()}
+  end
+
+  defp rcb_event(state, metadata, result) do
+    Telemetry.execute(
+      [:ex_iec61850, :client, :rcb, :result],
+      %{count: 1},
+      connection_metadata(state) |> Map.merge(metadata) |> Map.merge(Telemetry.outcome(result))
+    )
+  end
+
+  defp complete_request(state, id, request, reply, result, metadata) do
+    Process.cancel_timer(request.timer)
+    request_stop(state, id, request, result, metadata)
+    GenServer.reply(request.from, reply)
+  end
+
+  defp request_stop(state, id, request, result, metadata) do
+    Telemetry.execute(
+      [:ex_iec61850, :mms, :request, :stop],
+      %{count: 1, duration: System.monotonic_time() - request.started},
+      connection_metadata(state)
+      |> Map.merge(%{invoke_id: id, service: request.service, result: result})
+      |> Map.merge(metadata)
+    )
   end
 
   defp handle_mms_pdu(mms_bin, state) do
     with {:ok, %{class: :context_specific, tag: pdu_tag, value: body}, _} <-
            BerDecode.decode_tlv(mms_bin) do
-      Telemetry.execute([:ex_iec61850, :mms, :pdu, :received], %{bytes: byte_size(mms_bin)}, %{
-        pdu_tag: pdu_tag
-      })
+      Telemetry.execute(
+        [:ex_iec61850, :mms, :pdu, :received],
+        %{bytes: byte_size(mms_bin)},
+        Map.put(connection_metadata(state), :pdu_tag, pdu_tag)
+      )
 
       case pdu_tag do
         1 -> handle_confirmed_response(body, state)
@@ -304,35 +458,84 @@ defmodule ExIEC61850.Mms.IsoMms.Client.MmsClientConnection do
          {:ok, %{tag: svc_tag, value: svc_body}, _} <- BerDecode.decode_tlv(rest) do
       inv_id = BerDecode.decode_unsigned(inv_bytes)
       result = decode_service_resp(svc_tag, svc_body)
+      errors = for {:error, code} <- access_results(result), do: code
 
-      case Map.pop(state.pending, inv_id) do
-        {nil, pending} ->
-          %{state | pending: pending}
+      response_result =
+        case result do
+          {:error, _} -> :decode_error
+          _ when errors != [] -> :access_error
+          _ -> :ok
+        end
 
-        {from, pending} ->
-          GenServer.reply(from, {:ok, result})
-          %{state | pending: pending}
-      end
+      metadata = %{
+        service_tag: svc_tag,
+        member_failure_count: length(errors),
+        access_error_codes: Enum.uniq(errors)
+      }
+
+      finish_response(state, inv_id, {:ok, result}, response_result, metadata)
     else
       _ -> state
     end
   end
+
+  defp access_results(%{results: results}), do: results
+  defp access_results(_), do: []
 
   defp handle_confirmed_error(body, state) do
     with {:ok, items} <- BerDecode.decode_all(body),
          %{value: inv_bytes} <- Enum.find(items, &(&1.tag == 0)) do
       inv_id = BerDecode.decode_unsigned(inv_bytes)
 
-      case Map.pop(state.pending, inv_id) do
-        {nil, pending} ->
-          %{state | pending: pending}
+      metadata =
+        case Enum.find(items, &(&1.tag == 2)) do
+          %{value: service_error} -> service_error_metadata(service_error)
+          nil -> %{}
+        end
 
-        {from, pending} ->
-          GenServer.reply(from, {:error, :confirmed_error})
-          %{state | pending: pending}
-      end
+      finish_response(state, inv_id, {:error, :confirmed_error}, :confirmed_error, metadata)
     else
       _ -> state
+    end
+  end
+
+  defp service_error_metadata(body) do
+    case BerDecode.decode_tlv(body) do
+      {:ok, %{tag: 0, constructed?: true, value: error_class}, _} ->
+        case BerDecode.decode_tlv(error_class) do
+          {:ok, %{tag: class, value: code}, _} ->
+            %{service_error_class: class, service_error_code: BerDecode.decode_integer(code)}
+
+          _ ->
+            %{}
+        end
+
+      {:ok, %{tag: 0, value: code}, _} ->
+        %{service_error_code: BerDecode.decode_integer(code)}
+
+      _ ->
+        %{}
+    end
+  end
+
+  defp finish_response(state, inv_id, reply, result, metadata) do
+    case Map.pop(state.pending, inv_id) do
+      {nil, _} ->
+        reason = if MapSet.member?(state.timed_out, inv_id), do: :late, else: :unknown_invoke_id
+
+        Telemetry.execute(
+          [:ex_iec61850, :mms, :response, :unmatched],
+          %{count: 1},
+          connection_metadata(state)
+          |> Map.merge(metadata)
+          |> Map.merge(%{invoke_id: inv_id, reason: reason})
+        )
+
+        state
+
+      {request, pending} ->
+        complete_request(state, inv_id, request, reply, result, metadata)
+        %{state | pending: pending}
     end
   end
 
@@ -341,10 +544,63 @@ defmodule ExIEC61850.Mms.IsoMms.Client.MmsClientConnection do
          {:ok, items} <- BerDecode.decode_all(info_body),
          %{value: res_bytes} <- Enum.find(items, &(&1.class == :context_specific and &1.tag == 0)) do
       vals = MmsCommonMsg.decode_access_results(res_bytes)
-      if is_function(state.report_handler, 1), do: state.report_handler.(vals)
+      global? = is_function(state.report_handler, 1)
+      if global?, do: state.report_handler.(vals)
+
+      case vals do
+        [{:ok, %MmsValue{type: :visible_string, value: id}} | _] ->
+          metadata = Map.put(connection_metadata(state), :rpt_id, id)
+
+          case Map.get(state.report_handlers, id) do
+            {ref, handler} ->
+              dispatch_report(vals, ref, handler, metadata)
+
+            nil when not global? ->
+              report_disposition(metadata, :unknown_rpt_id)
+
+            nil ->
+              report_disposition(metadata, :global_only)
+          end
+
+        _ ->
+          report_disposition(connection_metadata(state), :invalid_report_id)
+      end
+    else
+      _ -> report_disposition(connection_metadata(state), :malformed_information_report)
     end
 
     state
+  end
+
+  defp dispatch_report(values, ref, handler, metadata) do
+    unwrapped =
+      Enum.map(values, fn
+        {:ok, value} -> value
+        error -> error
+      end)
+
+    report = ClientReport.from_mms_values(ref, unwrapped)
+    {measurements, fields} = ClientReport.telemetry_fields(report, unwrapped)
+
+    Telemetry.execute(
+      [:ex_iec61850, :client, :report, :received],
+      measurements,
+      metadata |> Map.put(:rcb_reference, ref) |> Map.merge(fields)
+    )
+
+    if is_function(handler, 2), do: handler.(values, report), else: handler.(values)
+  end
+
+  defp report_disposition(metadata, result) do
+    Telemetry.execute(
+      [:ex_iec61850, :client, :report, :disposition],
+      %{count: 1},
+      Map.put(metadata, :result, result)
+    )
+  end
+
+  defp remove_report_handler(handlers, ref) do
+    Map.reject(handlers, fn {_id, {reference, _handler}} -> reference == ref end)
   end
 
   defp decode_service_resp(0, b), do: MmsClientStatus.decode_response(b)

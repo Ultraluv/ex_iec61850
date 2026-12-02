@@ -661,7 +661,10 @@ defmodule ExIEC61850.IEC61850.Server.Impl.IedServer do
   def code_change(_old_vsn, state, _extra), do: {:ok, state}
 
   defp dispatch_reports(srv, rpts),
-    do: Enum.each(rpts, fn {t, v} -> MmsServer.send_information_report(srv, t, "RPT", v) end)
+    do:
+      Enum.each(rpts, fn {target, values, metadata} ->
+        MmsServer.send_information_report(srv, target, "RPT", values, metadata)
+      end)
 
   defp apply_ctl_effects(s, effects) do
     Enum.reduce(effects, s, fn

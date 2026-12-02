@@ -25,8 +25,8 @@ defmodule ExIEC61850.Mms.IsoServer.IsoServer do
   def is_running(pid), do: GenServer.call(pid, :is_running)
   def open_connections_count(pid), do: GenServer.call(pid, :open_connections_count)
 
-  def send_unconfirmed(pid, target, mms_pdu),
-    do: GenServer.cast(pid, {:send_unconfirmed, target, mms_pdu})
+  def send_unconfirmed(pid, target, mms_pdu, metadata \\ nil),
+    do: GenServer.cast(pid, {:send_unconfirmed, target, mms_pdu, metadata})
 
   @impl true
   def init(opts) do
@@ -78,18 +78,35 @@ defmodule ExIEC61850.Mms.IsoServer.IsoServer do
     do: {:reply, map_size(state.clients), state}
 
   @impl true
-  def handle_cast({:send_unconfirmed, target, mms_pdu}, state) do
+  def handle_cast({:send_unconfirmed, target, mms_pdu, metadata}, state) do
     targets =
       case target do
         :all -> Map.keys(state.clients)
         sock -> if Map.has_key?(state.clients, sock), do: [sock], else: []
       end
 
+    if targets == [] do
+      report_send_result(metadata, state.transport, %{result: :no_target})
+    end
+
     Enum.each(targets, fn sock ->
-      IsoConnection.send_mms_payload(sock, state.transport, mms_pdu)
+      result = IsoConnection.send_mms_payload(sock, state.transport, mms_pdu)
+      report_send_result(metadata, state.transport, Telemetry.outcome(result))
     end)
 
     {:noreply, state}
+  end
+
+  defp report_send_result(nil, _transport, _outcome), do: :ok
+
+  defp report_send_result(metadata, transport, outcome) do
+    Telemetry.execute(
+      [:ex_iec61850, :server, :report, :send_result],
+      %{count: 1},
+      metadata
+      |> Map.put(:transport, if(transport == :ssl, do: :tls, else: :tcp))
+      |> Map.merge(outcome)
+    )
   end
 
   @impl true

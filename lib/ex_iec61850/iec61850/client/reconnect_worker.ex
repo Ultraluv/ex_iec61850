@@ -22,6 +22,8 @@ defmodule ExIEC61850.IEC61850.Client.ReconnectWorker do
 
   alias ExIEC61850.IEC61850.Client.IedConnection
   alias ExIEC61850.Mms.IsoCommon.IsoConnectionParameters
+  alias ExIEC61850.Mms.IsoMms.Client.MmsClientConnection
+  alias ExIEC61850.Telemetry
 
   defstruct [
     :host,
@@ -33,6 +35,7 @@ defmodule ExIEC61850.IEC61850.Client.ReconnectWorker do
     initial_backoff_ms: 500,
     max_backoff_ms: 15_000,
     current_backoff_ms: 500,
+    attempt: 1,
     connected?: false
   ]
 
@@ -111,24 +114,31 @@ defmodule ExIEC61850.IEC61850.Client.ReconnectWorker do
          %{
            state
            | connected?: true,
+             attempt: 1,
              current_backoff_ms: state.initial_backoff_ms,
              reconnect_timer: nil
          }}
 
-      {:error, _reason} ->
+      {:error, reason} ->
         delay = state.current_backoff_ms
-        timer = Process.send_after(self(), :attempt_connect, delay)
+        timer = schedule_reconnect(state, delay, reason)
         next_backoff = min(delay * 2, state.max_backoff_ms)
 
         {:noreply,
-         %{state | connected?: false, current_backoff_ms: next_backoff, reconnect_timer: timer}}
+         %{
+           state
+           | connected?: false,
+             current_backoff_ms: next_backoff,
+             reconnect_timer: timer,
+             attempt: state.attempt + 1
+         }}
     end
   end
 
   def handle_info({:ied_disconnected, reason}, state) do
     invoke_cb(state.on_disconnected, [reason])
     if state.reconnect_timer, do: Process.cancel_timer(state.reconnect_timer)
-    timer = Process.send_after(self(), :attempt_connect, state.initial_backoff_ms)
+    timer = schedule_reconnect(state, state.initial_backoff_ms, reason)
 
     {:noreply,
      %{
@@ -148,6 +158,19 @@ defmodule ExIEC61850.IEC61850.Client.ReconnectWorker do
 
   @impl true
   def code_change(_old_vsn, state, _extra), do: {:ok, state}
+
+  defp schedule_reconnect(state, delay, reason) do
+    timer = Process.send_after(self(), :attempt_connect, delay)
+    metadata = MmsClientConnection.get_connection_metadata(state.conn)
+
+    Telemetry.execute(
+      [:ex_iec61850, :client, :reconnect, :scheduled],
+      %{count: 1, delay_ms: delay},
+      Map.merge(metadata, %{attempt: state.attempt, reason: reason})
+    )
+
+    timer
+  end
 
   defp invoke_cb({mod, fun, extra}, args), do: apply(mod, fun, args ++ extra)
   defp invoke_cb(fun, args) when is_function(fun), do: apply(fun, args)

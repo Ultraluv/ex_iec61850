@@ -6,9 +6,11 @@ defmodule ExIEC61850.Telemetry do
 
   ### Client (`ExIEC61850.IEC61850.Client.IedConnection`)
   - `[:ex_iec61850, :client, :connect, :start | :stop | :exception]`
-  - `[:ex_iec61850, :client, :connection, :closed]`
+  - `[:ex_iec61850, :client, :connection, :attempt | :closed]`
+  - `[:ex_iec61850, :client, :reconnect, :scheduled]`
+  - `[:ex_iec61850, :client, :rcb, :result]`
   - `[:ex_iec61850, :client, :request, :start | :stop | :exception]`
-  - `[:ex_iec61850, :client, :report, :received]`
+  - `[:ex_iec61850, :client, :report, :received | :disposition]`
   - `[:ex_iec61850, :client, :control, :operate | :select | :cancel]`
 
   ### Server (`ExIEC61850.IEC61850.Server.Impl.IedServer`)
@@ -17,10 +19,32 @@ defmodule ExIEC61850.Telemetry do
   - `[:ex_iec61850, :server, :connection, :opened | :closed]`
   - `[:ex_iec61850, :server, :attribute, :updated]`
   - `[:ex_iec61850, :server, :control, :executed]`
-  - `[:ex_iec61850, :server, :report, :sent]`
+  - `[:ex_iec61850, :server, :report, :sent]` (legacy generation event for attribute updates)
+  - `[:ex_iec61850, :server, :report, :generated | :buffered | :evicted]`
+  - `[:ex_iec61850, :server, :report, :replay_selected | :cursor | :buffer_cleared]`
+  - `[:ex_iec61850, :server, :report, :send_result]`
+
+  `:replay_selected` records the number of buffered entries selected. Its `:replay_id`
+  links the batch to individual `:send_result` events. A successful send records
+  acceptance by the local TCP/TLS socket. `:no_target` records a delivery with no
+  matching socket.
 
   ### MMS (`ExIEC61850.Mms.*`)
   - `[:ex_iec61850, :mms, :pdu, :sent | :received]`
+  - `[:ex_iec61850, :mms, :request, :stop]`
+  - `[:ex_iec61850, :mms, :response, :unmatched]`
+
+  Client `:connection_id` identifies the connection process. A fresh `:session_id`
+  identifies each association attempt. Correlate MMS events by session and invoke ID.
+  `:duration` is in native monotonic units and `:delay_ms` is in milliseconds.
+  Timed-out requests return `{:error, :timeout}`. The client retains up to 1,024
+  timed-out invoke IDs per session for late response classification.
+
+  Subscribe to both client report events to count registered reports and reports
+  without a registered handler. `:received` includes `:result` and sends one event
+  per registered report, even when the raw global callback is installed as well.
+  Optional header fields are included only when decoded. A registered report with
+  an invalid payload can still reach the callback with the parser's fallback value.
 
   ### GOOSE (`ExIEC61850.Goose.*`)
   - `[:ex_iec61850, :goose, :publish]`
@@ -37,6 +61,19 @@ defmodule ExIEC61850.Telemetry do
   require Logger
 
   @events [
+    [:ex_iec61850, :client, :connection, :attempt],
+    [:ex_iec61850, :client, :reconnect, :scheduled],
+    [:ex_iec61850, :client, :rcb, :result],
+    [:ex_iec61850, :client, :report, :disposition],
+    [:ex_iec61850, :mms, :request, :stop],
+    [:ex_iec61850, :mms, :response, :unmatched],
+    [:ex_iec61850, :server, :report, :generated],
+    [:ex_iec61850, :server, :report, :buffered],
+    [:ex_iec61850, :server, :report, :evicted],
+    [:ex_iec61850, :server, :report, :replay_selected],
+    [:ex_iec61850, :server, :report, :buffer_cleared],
+    [:ex_iec61850, :server, :report, :cursor],
+    [:ex_iec61850, :server, :report, :send_result],
     [:ex_iec61850, :client, :connect, :start],
     [:ex_iec61850, :client, :connect, :stop],
     [:ex_iec61850, :client, :connect, :exception],
@@ -70,6 +107,12 @@ defmodule ExIEC61850.Telemetry do
   """
   @spec events() :: [list(atom())]
   def events, do: @events
+
+  @doc false
+  def outcome(:ok), do: %{result: :ok}
+  def outcome({:ok, _}), do: %{result: :ok}
+  def outcome({:error, reason}), do: %{result: :error, reason: reason}
+  def outcome(_), do: %{result: :unexpected_response}
 
   @doc """
   Executes a telemetry event with measurements and metadata.
