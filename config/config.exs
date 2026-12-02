@@ -78,7 +78,7 @@ config :ex_iec61850,
   # --- MMS Identity & Filestore & Limits ---
   default_mms_vendor_name: "ExIEC61850",
   default_mms_model_name: "ExIED",
-  default_mms_revision: "0.1.0",
+  default_mms_revision: "0.1.1",
   virtual_filestore_basepath: "./vmd-filestore/",
   mms_max_number_of_open_files_per_connection: 5,
   mms_max_number_of_domain_specific_data_sets: 10,

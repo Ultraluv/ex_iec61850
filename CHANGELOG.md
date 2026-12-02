@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.1
+
+### Added
+
+- Session-correlated telemetry for connection attempts, disconnects, reconnect backoff, and MMS request outcomes.
+- RCB configuration outcomes, report parsing and dispatch telemetry, and BRCB generation, buffering, replay, and socket send events.
+
+### Fixed
+
+- MMS requests with no response are removed from the pending set after 10 seconds and return `{:error, :timeout}`. Late responses are reported separately.
+- Reports expose dataset member indices and decode optional segmentation headers and BRCB overflow flags.
+
 ## 0.1.0
 
 ### Added

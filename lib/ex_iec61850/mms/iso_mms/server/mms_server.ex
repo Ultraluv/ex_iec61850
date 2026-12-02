@@ -70,7 +70,7 @@ defmodule ExIEC61850.Mms.IsoMms.Server.MmsServer do
   defp dispatch_service(0, inv_id, _body, _cid, _h), do: MmsStatusService.encode_response(inv_id)
 
   defp dispatch_service(2, inv_id, _body, _cid, _h),
-    do: MmsIdentifyService.encode_response(inv_id, "ExIEC61850", "ExIED", "0.1.0")
+    do: MmsIdentifyService.encode_response(inv_id, "ExIEC61850", "ExIED", ExIEC61850.version())
 
   defp dispatch_service(1, inv_id, body, _cid, h) do
     params = MmsGetNamelistService.decode_request(body)

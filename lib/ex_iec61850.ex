@@ -27,7 +27,7 @@ defmodule ExIEC61850 do
 
   @doc "Returns the current `ExIEC61850` package version string."
   @spec version() :: String.t()
-  def version, do: "0.1.0"
+  def version, do: "0.1.1"
 
   # ---------------------------------------------------------------------------
   # Client Facade

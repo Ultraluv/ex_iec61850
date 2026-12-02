@@ -4,12 +4,12 @@ Pure Elixir implementation of the **IEC 61850** protocol stack (MMS, GOOSE, Samp
 
 ## Installation
 
-Add `ex_iec61850` and `telemetry` to your `mix.exs` dependencies:
+Add `ex_iec61850` to your `mix.exs` dependencies. It depends on `:telemetry ~> 1.4`.
 
 ```elixir
 def deps do
   [
-    {:ex_iec61850, "~> 0.1.0"}
+    {:ex_iec61850, "~> 0.1.1"}
   ]
 end
 ```
@@ -57,11 +57,32 @@ end
 | Model & Config Generators | `tools/model_generator/sample_model.icd`, `mix iec61850.gen.{model,config}` |
 | Examples, Demos & Fuzzing | `examples/<name>/<file>.exs` (48 examples), `demos/substation_demo.exs`, `fuzz/fuzz_decoders.exs` |
 
-## Telemetry (`{:telemetry, "~> 1.4"}`)
+## Telemetry
 
 ```elixir
 ExIEC61850.Telemetry.attach_default_logger(level: :info)
 ```
+
+Use `ExIEC61850.Telemetry.events/0` to list emitted events. All paths below begin with `:ex_iec61850`.
+
+| Path | What it records |
+|---|---|
+| `[:client, :connection, :attempt]`, `[:client, :connection, :closed]` | Association outcome, TCP/TLS/ISO failure stage, close reason, and in-flight count at disconnect. |
+| `[:client, :reconnect, :scheduled]` | Retry attempt, backoff delay in milliseconds, and the preceding failure reason. |
+| `[:mms, :request, :stop]`, `[:mms, :response, :unmatched]` | Request duration and outcome, access or service error codes when available, and late or unknown invoke IDs. |
+| `[:client, :rcb, :result]` | RCB reads, writes by attribute, and report handler registration or removal, including `RptID` conflicts. |
+| `[:client, :report, :received]`, `[:client, :report, :disposition]` | One event per registered report even with both callbacks enabled, plus malformed or unregistered report outcomes. Decoded optional headers and member failure counts are included when available. |
+| `[:server, :report, :generated]`, `[:server, :report, :buffered]`, `[:server, :report, :evicted]` | Report generation, BRCB buffer admission, and eviction. |
+| `[:server, :report, :replay_selected]`, `[:server, :report, :cursor]`, `[:server, :report, :buffer_cleared]`, `[:server, :report, :send_result]` | Replay selection, cursor outcome, buffer clearing, and local socket send result. |
+
+Correlate client events by `:connection_id` and `:session_id`, and MMS requests within a
+session by `:invoke_id`. Durations use native monotonic time units. An MMS request that
+receives no response within 10 seconds returns `{:error, :timeout}` and is removed from
+the pending requests. Its late response can be reported separately.
+
+The legacy `[:server, :report, :sent]` event still records generation after an attribute
+update. Use `[:server, :report, :send_result]` to measure acceptance by the local TCP/TLS
+socket and `:replay_id` to associate those results with the selected replay batch.
 
 ## Running Tests, Fuzzing, Demos & Examples
 
@@ -69,6 +90,7 @@ ExIEC61850.Telemetry.attach_default_logger(level: :info)
 mix deps.get
 mix compile --warnings-as-errors
 mix test
+mix test test/ex_iec61850/telemetry_test.exs
 mix run fuzz/fuzz_decoders.exs 500
 mix run demos/substation_demo.exs
 
