@@ -1,7 +1,7 @@
 defmodule ExIEC61850.MixProject do
   use Mix.Project
 
-  @version "0.1.3"
+  @version "0.1.4"
   @source_url "https://github.com/Ultraluv/ex_iec61850"
 
   def project do

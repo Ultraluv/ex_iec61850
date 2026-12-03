@@ -26,6 +26,7 @@ defmodule ExIEC61850.IEC61850.Server.Impl.IedServer do
     :integrity_timer,
     :goose_timer,
     :ets_table,
+    telemetry_context: %{},
     values: %{},
     mms_index: %{},
     controls: %{},
@@ -131,6 +132,7 @@ defmodule ExIEC61850.IEC61850.Server.Impl.IedServer do
     cfg = Keyword.get(opts, :config, %IedServerConfig{})
     tls_options = Keyword.get(opts, :tls_options, cfg.tls_options)
     authenticator = Keyword.get(opts, :authenticator, cfg.authenticator)
+    telemetry_context = Telemetry.normalize_context(Keyword.get(opts, :telemetry_context))
 
     file_opts =
       opts
@@ -148,6 +150,9 @@ defmodule ExIEC61850.IEC61850.Server.Impl.IedServer do
              bind_ip: Keyword.get(opts, :bind_ip),
              authenticator: authenticator,
              max_connections: cfg.max_mms_connections,
+             enable_file_service: cfg.enable_file_service,
+             enable_dynamic_data_set_service: cfg.enable_dynamic_data_set_service,
+             telemetry_context: telemetry_context,
              ets_table: ets_table,
              ied_server: me,
              connection_handler: {__MODULE__, :notify_connection, [me]}
@@ -157,13 +162,14 @@ defmodule ExIEC61850.IEC61850.Server.Impl.IedServer do
          model: model,
          mms_server: mms_server,
          config: cfg,
+         telemetry_context: telemetry_context,
          ets_table: ets_table,
          file_server: MmsFileService.new(file_opts),
          log_storage: log_storage,
          values: values,
          mms_index: mms_index,
          controls: Control.init_from_model(model),
-         rcbs: Reporting.init_from_model(model),
+         rcbs: Reporting.init_from_model(model, telemetry_context),
          sgcbs: MmsMapping.init_sgcbs(model)
        }}
     else
@@ -175,10 +181,14 @@ defmodule ExIEC61850.IEC61850.Server.Impl.IedServer do
   def handle_call({:start, port}, _from, state) do
     case MmsServer.start(state.mms_server, port) do
       :ok ->
-        Telemetry.execute([:ex_iec61850, :server, :start], %{count: 1}, %{
-          model: state.model.name,
-          port: port
-        })
+        Telemetry.execute(
+          [:ex_iec61850, :server, :start],
+          %{count: 1},
+          Telemetry.merge_context(state.telemetry_context, %{
+            model: state.model.name,
+            port: port
+          })
+        )
 
         if state.integrity_timer, do: Process.cancel_timer(state.integrity_timer)
         if state.goose_timer, do: Process.cancel_timer(state.goose_timer)
@@ -195,7 +205,13 @@ defmodule ExIEC61850.IEC61850.Server.Impl.IedServer do
     if state.integrity_timer, do: Process.cancel_timer(state.integrity_timer)
     if state.goose_timer, do: Process.cancel_timer(state.goose_timer)
     MmsServer.stop(state.mms_server)
-    Telemetry.execute([:ex_iec61850, :server, :stop], %{count: 1}, %{model: state.model.name})
+
+    Telemetry.execute(
+      [:ex_iec61850, :server, :stop],
+      %{count: 1},
+      Telemetry.merge_context(state.telemetry_context, %{model: state.model.name})
+    )
+
     {:reply, :ok, %{state | integrity_timer: nil, goose_timer: nil}}
   end
 
@@ -287,9 +303,11 @@ defmodule ExIEC61850.IEC61850.Server.Impl.IedServer do
     vals = Map.put(s.values, ref, val)
     :ets.insert(s.ets_table, {{:val, ref}, val})
 
-    Telemetry.execute([:ex_iec61850, :server, :attribute, :updated], %{count: 1}, %{
-      attribute: ref
-    })
+    Telemetry.execute(
+      [:ex_iec61850, :server, :attribute, :updated],
+      %{count: 1},
+      Telemetry.merge_context(s.telemetry_context, %{attribute: ref})
+    )
 
     reason =
       cond do
@@ -454,7 +472,8 @@ defmodule ExIEC61850.IEC61850.Server.Impl.IedServer do
                 "#{dom}/#{Enum.at(parts, 0)}.#{Enum.at(parts, 2)}",
                 List.last(parts),
                 val,
-                cid
+                cid,
+                acc.telemetry_context
               )
 
             {r, apply_ctl_effects(%{acc | controls: nc}, eff)}

@@ -10,7 +10,7 @@ defmodule ExIEC61850.Telemetry do
   - `[:ex_iec61850, :client, :reconnect, :scheduled]`
   - `[:ex_iec61850, :client, :rcb, :result]`
   - `[:ex_iec61850, :client, :request, :start | :stop | :exception]`
-  - `[:ex_iec61850, :client, :report, :received | :disposition]`
+  - `[:ex_iec61850, :client, :report, :received | :disposition | :segment]`
   - `[:ex_iec61850, :client, :control, :operate | :select | :cancel]`
 
   ### Server (`ExIEC61850.IEC61850.Server.Impl.IedServer`)
@@ -65,6 +65,7 @@ defmodule ExIEC61850.Telemetry do
     [:ex_iec61850, :client, :reconnect, :scheduled],
     [:ex_iec61850, :client, :rcb, :result],
     [:ex_iec61850, :client, :report, :disposition],
+    [:ex_iec61850, :client, :report, :segment],
     [:ex_iec61850, :mms, :request, :stop],
     [:ex_iec61850, :mms, :response, :unmatched],
     [:ex_iec61850, :server, :report, :generated],
@@ -113,6 +114,36 @@ defmodule ExIEC61850.Telemetry do
   def outcome({:ok, _}), do: %{result: :ok}
   def outcome({:error, reason}), do: %{result: :error, reason: reason}
   def outcome(_), do: %{result: :unexpected_response}
+
+  @doc """
+  Normalizes an optional caller-supplied `telemetry_context` map to flat scalar values.
+  Non-map inputs or non-scalar values are ignored to guard against high-cardinality or
+  complex payloads leaking into telemetry metadata.
+  """
+  @spec normalize_context(term()) :: map()
+  def normalize_context(ctx) when is_map(ctx) and not is_struct(ctx) do
+    for {k, v} <- ctx,
+        is_atom(k) or is_binary(k),
+        is_binary(v) or is_atom(v) or is_number(v) or is_boolean(v),
+        into: %{} do
+      {k, v}
+    end
+  end
+
+  def normalize_context(_), do: %{}
+
+  @doc """
+  Merges caller `telemetry_context` underneath native library `metadata` so that
+  library-owned keys (`:result`, `:stage`, `:reason`, `:duration`, etc.) cannot be overwritten.
+  """
+  @spec merge_context(map(), map()) :: map()
+  def merge_context(context, metadata) when is_map(context) and map_size(context) == 0,
+    do: metadata
+
+  def merge_context(context, metadata) when is_map(context) and is_map(metadata),
+    do: Map.merge(context, metadata)
+
+  def merge_context(_, metadata), do: metadata
 
   @doc """
   Executes a telemetry event with measurements and metadata.

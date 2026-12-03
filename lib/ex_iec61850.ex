@@ -27,7 +27,7 @@ defmodule ExIEC61850 do
 
   @doc "Returns the current `ExIEC61850` package version string."
   @spec version() :: String.t()
-  def version, do: "0.1.3"
+  def version, do: "0.1.4"
 
   # ---------------------------------------------------------------------------
   # Client Facade
@@ -60,7 +60,7 @@ defmodule ExIEC61850 do
       tls_options: tls
     }
 
-    conn_opts = [params: params] ++ Keyword.take(opts, [:name])
+    conn_opts = [params: params] ++ Keyword.take(opts, [:name, :telemetry_context])
 
     with {:ok, conn} <- IedConnection.create(conn_opts),
          :ok <- maybe_install_closed_handler(conn, Keyword.get(opts, :closed_handler)),

@@ -24,13 +24,15 @@ defmodule ExIEC61850.Mms.IsoMms.Server.MmsServer do
   alias ExIEC61850.Telemetry
 
   def create(opts \\ []) do
-    handlers = Map.new(opts)
+    telemetry_context = Telemetry.normalize_context(Keyword.get(opts, :telemetry_context))
+    handlers = opts |> Map.new() |> Map.put(:telemetry_context, telemetry_context)
 
     IsoServer.start_link(
       tls_options: Keyword.get(opts, :tls_options),
       bind_ip: Keyword.get(opts, :bind_ip),
       authenticator: Keyword.get(opts, :authenticator),
       max_connections: Keyword.get(opts, :max_connections, 100),
+      telemetry_context: telemetry_context,
       on_connection: Keyword.get(opts, :connection_handler),
       on_associate: {__MODULE__, :handle_associate, []},
       on_message: {__MODULE__, :handle_mms_message, [handlers]}
@@ -58,9 +60,11 @@ defmodule ExIEC61850.Mms.IsoMms.Server.MmsServer do
          {:ok, %{tag: svc_tag, value: svc_body}, _} <- BerDecode.decode_tlv(rest) do
       inv_id = BerDecode.decode_unsigned(inv_bytes)
 
-      Telemetry.execute([:ex_iec61850, :mms, :pdu, :received], %{bytes: byte_size(mms_bin)}, %{
-        svc_tag: svc_tag
-      })
+      Telemetry.execute(
+        [:ex_iec61850, :mms, :pdu, :received],
+        %{bytes: byte_size(mms_bin)},
+        Telemetry.merge_context(Map.get(handlers, :telemetry_context, %{}), %{svc_tag: svc_tag})
+      )
 
       {:reply, dispatch_service(svc_tag, inv_id, svc_body, client_id, handlers)}
     else
@@ -123,9 +127,13 @@ defmodule ExIEC61850.Mms.IsoMms.Server.MmsServer do
   end
 
   defp dispatch_service(11, inv_id, body, _cid, h) do
-    params = MmsNamedVariableListService.decode_define(body)
-    call_handler(h, :define_list_handler, [params], {:mms_define_list, params}, :ok)
-    MmsNamedVariableListService.encode_define_response(inv_id)
+    if Map.get(h, :enable_dynamic_data_set_service, true) do
+      params = MmsNamedVariableListService.decode_define(body)
+      call_handler(h, :define_list_handler, [params], {:mms_define_list, params}, :ok)
+      MmsNamedVariableListService.encode_define_response(inv_id)
+    else
+      MmsCommonMsg.encode_confirmed_error(inv_id, 4)
+    end
   end
 
   defp dispatch_service(12, inv_id, body, _cid, h) do
@@ -147,15 +155,23 @@ defmodule ExIEC61850.Mms.IsoMms.Server.MmsServer do
   end
 
   defp dispatch_service(13, inv_id, body, _cid, h) do
-    params = MmsNamedVariableListService.decode_delete(body)
-    del = call_handler(h, :delete_list_handler, [params], {:mms_delete_list, params}, 1)
-    MmsNamedVariableListService.encode_delete_response(inv_id, del, del)
+    if Map.get(h, :enable_dynamic_data_set_service, true) do
+      params = MmsNamedVariableListService.decode_delete(body)
+      del = call_handler(h, :delete_list_handler, [params], {:mms_delete_list, params}, 1)
+      MmsNamedVariableListService.encode_delete_response(inv_id, del, del)
+    else
+      MmsCommonMsg.encode_confirmed_error(inv_id, 4)
+    end
   end
 
   defp dispatch_service(46, inv_id, body, _cid, h) do
-    params = MmsFileService.decode_obtain_file(body)
-    call_handler(h, :file_handler, [:obtain_file, params], {:mms_file, :obtain_file, params}, :ok)
-    MmsFileService.encode_obtain_file_response(inv_id)
+    if Map.get(h, :enable_file_service, true) do
+      params = MmsFileService.decode_obtain_file(body)
+      call_handler(h, :file_handler, [:obtain_file, params], {:mms_file, :obtain_file, params}, :ok)
+      MmsFileService.encode_obtain_file_response(inv_id)
+    else
+      MmsCommonMsg.encode_confirmed_error(inv_id, 4)
+    end
   end
 
   defp dispatch_service(65, inv_id, body, _cid, h) do
@@ -210,9 +226,13 @@ defmodule ExIEC61850.Mms.IsoMms.Server.MmsServer do
     do: MmsCommonMsg.encode_confirmed_error(inv_id, 4)
 
   defp handle_file(inv_id, svc, params, h, enc_fn) do
-    case call_handler(h, :file_handler, [svc, params], {:mms_file, svc, params}, {:error, 10}) do
-      {:ok, payload} -> enc_fn.(payload)
-      {:error, code} -> MmsCommonMsg.encode_confirmed_error(inv_id, code)
+    if Map.get(h, :enable_file_service, true) do
+      case call_handler(h, :file_handler, [svc, params], {:mms_file, svc, params}, {:error, 10}) do
+        {:ok, payload} -> enc_fn.(payload)
+        {:error, code} -> MmsCommonMsg.encode_confirmed_error(inv_id, code)
+      end
+    else
+      MmsCommonMsg.encode_confirmed_error(inv_id, 4)
     end
   end
 

@@ -14,18 +14,22 @@ defmodule ExIEC61850.IEC61850.Client.IedConnection do
     do: MmsClientConnection.create(params: params)
 
   def connect(conn, host, port \\ 102) do
+    ctx = MmsClientConnection.get_telemetry_context(conn)
+    start_meta = Telemetry.merge_context(ctx, %{hostname: host, port: port, connection_id: conn})
+
     Telemetry.span(
       [:ex_iec61850, :client, :connect],
-      %{hostname: host, port: port, connection_id: conn},
+      start_meta,
       fn ->
         res = MmsClientConnection.connect(conn, host, port)
-        {res, %{hostname: host, port: port, connection_id: conn, result: res}}
+        {res, Telemetry.merge_context(ctx, %{hostname: host, port: port, connection_id: conn, result: res})}
       end
     )
   end
 
   def close(conn), do: MmsClientConnection.close(conn)
   def get_state(conn), do: MmsClientConnection.get_state(conn)
+  def session_id(conn), do: MmsClientConnection.session_id(conn)
 
   def install_connection_closed_handler(conn, fun),
     do: MmsClientConnection.set_connection_closed_handler(conn, fun)
@@ -267,12 +271,19 @@ defmodule ExIEC61850.IEC61850.Client.IedConnection do
     end)
   end
 
-  def install_report_handler(conn, rcb_ref, rpt_id, handler) when is_function(handler, 1) do
+  def install_report_handler(conn, rcb_ref, rpt_id, handler, opts \\ [])
+      when is_function(handler, 1) and is_list(opts) do
     id = rpt_id || default_report_id(conn, rcb_ref)
 
-    MmsClientConnection.register_report_handler(conn, id, rcb_ref, fn _values, report ->
-      handler.(report)
-    end)
+    MmsClientConnection.register_report_handler(
+      conn,
+      id,
+      rcb_ref,
+      fn _values, report ->
+        handler.(report)
+      end,
+      opts
+    )
   end
 
   def uninstall_report_handler(conn, rcb_ref),
@@ -450,7 +461,8 @@ defmodule ExIEC61850.IEC61850.Client.IedConnection do
   end
 
   defp with_req(conn, op, meta, fun) do
-    metadata = Map.merge(meta, %{operation: op, connection_id: conn})
+    ctx = MmsClientConnection.get_telemetry_context(conn)
+    metadata = Telemetry.merge_context(ctx, Map.merge(meta, %{operation: op, connection_id: conn}))
 
     Telemetry.span([:ex_iec61850, :client, :request], metadata, fn ->
       result = fun.()

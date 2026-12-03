@@ -6,7 +6,7 @@ defmodule ExIEC61850.Mms.IsoMms.Client.MmsClientConnection do
 
   use GenServer
 
-  alias ExIEC61850.IEC61850.Client.ClientReport
+  alias ExIEC61850.IEC61850.Client.{ClientReport, ReportSegments}
   alias ExIEC61850.Mms.Asn1.BerDecode
   alias ExIEC61850.Mms.IsoClient.IsoClientConnection
   alias ExIEC61850.Mms.IsoCommon.IsoConnectionParameters
@@ -29,6 +29,7 @@ defmodule ExIEC61850.Mms.IsoMms.Client.MmsClientConnection do
 
   @request_timeout 10_000
   @late_response_limit 1024
+  @stale_session_limit 8
 
   defstruct [
     :iso,
@@ -36,8 +37,12 @@ defmodule ExIEC61850.Mms.IsoMms.Client.MmsClientConnection do
     :report_handler,
     :closed_handler,
     :session_id,
+    telemetry_context: %{},
     timed_out: MapSet.new(),
     report_handlers: %{},
+    segment_assemblies: %{},
+    stale_sessions: %{},
+    stale_order: [],
     state: :closed,
     invoke_id: 1,
     pending: %{},
@@ -49,15 +54,25 @@ defmodule ExIEC61850.Mms.IsoMms.Client.MmsClientConnection do
   def connect(pid, host, port \\ 102), do: GenServer.call(pid, {:connect, host, port}, 15_000)
   def close(pid), do: GenServer.call(pid, :close)
   def get_state(pid), do: GenServer.call(pid, :get_state)
+  def session_id(pid), do: GenServer.call(pid, :session_id)
 
   @doc false
   def get_connection_metadata(pid), do: GenServer.call(pid, :connection_metadata)
 
+  @doc false
+  def get_telemetry_context(pid) do
+    try do
+      GenServer.call(pid, :telemetry_context)
+    catch
+      :exit, _ -> %{}
+    end
+  end
+
   def set_report_handler(pid, fun) when is_function(fun, 1),
     do: GenServer.call(pid, {:set_report_handler, fun})
 
-  def register_report_handler(pid, rpt_id, rcb_ref, handler),
-    do: GenServer.call(pid, {:register_report_handler, rpt_id, rcb_ref, handler})
+  def register_report_handler(pid, rpt_id, rcb_ref, handler, opts \\ []),
+    do: GenServer.call(pid, {:register_report_handler, rpt_id, rcb_ref, handler, opts})
 
   def unregister_report_handler(pid, rcb_ref),
     do: GenServer.call(pid, {:unregister_report_handler, rcb_ref})
@@ -208,8 +223,13 @@ defmodule ExIEC61850.Mms.IsoMms.Client.MmsClientConnection do
       )
 
   @impl true
-  def init(opts),
-    do: {:ok, %__MODULE__{params: Keyword.get(opts, :params, %IsoConnectionParameters{})}}
+  def init(opts) do
+    {:ok,
+     %__MODULE__{
+       params: Keyword.get(opts, :params, %IsoConnectionParameters{}),
+       telemetry_context: Telemetry.normalize_context(Keyword.get(opts, :telemetry_context))
+     }}
+  end
 
   @impl true
   def handle_call({:connect, host, port}, _from, state) do
@@ -260,27 +280,41 @@ defmodule ExIEC61850.Mms.IsoMms.Client.MmsClientConnection do
 
   def handle_call(:get_state, _from, state), do: {:reply, state.state, state}
 
+  def handle_call(:session_id, _from, state), do: {:reply, state.session_id, state}
+
+  def handle_call(:telemetry_context, _from, state), do: {:reply, state.telemetry_context, state}
+
   def handle_call({:set_report_handler, fun}, _from, state),
     do: {:reply, :ok, %{state | report_handler: fun}}
 
-  def handle_call({:register_report_handler, id, ref, handler}, _from, state) do
-    {result, handlers} =
+  def handle_call({:register_report_handler, id, ref, handler, opts}, _from, state) do
+    config = build_report_handler_config(ref, handler, opts, state.session_id)
+
+    {result, handlers, assemblies} =
       case Map.get(state.report_handlers, id) do
-        {other, _} when other != ref ->
-          {{:error, :report_id_conflict}, state.report_handlers}
+        %{rcb_ref: other, session_id: existing_session}
+        when other != ref and (is_nil(existing_session) or existing_session == state.session_id) ->
+          {{:error, :report_id_conflict}, state.report_handlers, state.segment_assemblies}
 
         _ ->
           handlers = remove_report_handler(state.report_handlers, ref)
-          {:ok, Map.put(handlers, id, {ref, handler})}
+          assemblies = clear_segment_assembly(state.segment_assemblies, ref)
+          {:ok, Map.put(handlers, id, config), assemblies}
       end
 
     rcb_event(state, %{operation: :register, rcb_reference: ref, rpt_id: id}, result)
-    {:reply, result, %{state | report_handlers: handlers}}
+    {:reply, result, %{state | report_handlers: handlers, segment_assemblies: assemblies}}
   end
 
   def handle_call({:unregister_report_handler, ref}, _from, state) do
     rcb_event(state, %{operation: :unregister, rcb_reference: ref}, :ok)
-    {:reply, :ok, %{state | report_handlers: remove_report_handler(state.report_handlers, ref)}}
+
+    {:reply, :ok,
+     %{
+       state
+       | report_handlers: remove_report_handler(state.report_handlers, ref),
+         segment_assemblies: clear_segment_assembly(state.segment_assemblies, ref)
+     }}
   end
 
   def handle_call({:set_closed_handler, fun}, _from, state),
@@ -332,7 +366,8 @@ defmodule ExIEC61850.Mms.IsoMms.Client.MmsClientConnection do
   end
 
   @impl true
-  def handle_info({tag, sock, data}, %{iso: %{socket: sock}} = state) when tag in [:tcp, :ssl] do
+  def handle_info({tag, sock, data}, %{state: :connected, iso: %{socket: sock}} = state)
+      when tag in [:tcp, :ssl] do
     {new_iso, mms_pdus} = IsoClientConnection.feed_bytes(state.iso, data)
     new_state = Enum.reduce(mms_pdus, %{state | iso: new_iso}, &handle_mms_pdu/2)
     {:noreply, new_state}
@@ -367,30 +402,71 @@ defmodule ExIEC61850.Mms.IsoMms.Client.MmsClientConnection do
     end
   end
 
+  def handle_info(
+        {:report_segment_timeout, session_id, rcb_ref, assembly_ref},
+        %{state: :connected, session_id: session_id} = state
+      ) do
+    case Map.get(state.segment_assemblies, rcb_ref) do
+      %{assembly: %{ref: ^assembly_ref} = assembly, error_handler: error_handler} ->
+        state = %{state | segment_assemblies: Map.delete(state.segment_assemblies, rcb_ref)}
+
+        emit_segment_telemetry(
+          state,
+          rcb_ref,
+          assembly.entry_id,
+          assembly.segments,
+          :timeout,
+          :segment_timeout
+        )
+
+        invoke_error_handler(error_handler, rcb_ref, :segment_timeout, %{
+          rcb_reference: rcb_ref,
+          entry_id: assembly.entry_id,
+          segments: assembly.segments,
+          session_id: state.session_id
+        })
+
+        {:noreply, state}
+
+      _ ->
+        {:noreply, state}
+    end
+  end
+
+  def handle_info({:report_segment_timeout, _session_id, _rcb_ref, _assembly_ref}, state),
+    do: {:noreply, state}
+
+  def handle_info({tag, sock, data}, state) when tag in [:tcp, :ssl] do
+    {:noreply, handle_stale_socket_data(sock, data, state)}
+  end
+
   def handle_info(message, state)
       when is_tuple(message) and
-             elem(message, 0) in [:tcp, :ssl, :tcp_closed, :ssl_closed, :tcp_error, :ssl_error],
+             elem(message, 0) in [:tcp_closed, :ssl_closed, :tcp_error, :ssl_error],
       do: {:noreply, state}
 
   @impl true
   def code_change(_old_vsn, state, _extra), do: {:ok, state}
 
   defp connection_metadata(state) do
-    %{
+    Telemetry.merge_context(state.telemetry_context, %{
       connection_id: self(),
       session_id: state.session_id,
       transport: if(state.params.tls_options, do: :tls, else: :tcp)
-    }
+    })
   end
 
   defp disconnect(%{iso: nil} = state, _reason), do: state
 
   defp disconnect(state, reason) do
     IsoClientConnection.close(state.iso)
+    {stale_sessions, stale_order} = record_stale_session(state)
 
     Enum.each(state.pending, fn {id, request} ->
       complete_request(state, id, request, {:error, reason}, :disconnected, %{reason: reason})
     end)
+
+    abort_segment_assemblies(state, reason)
 
     Telemetry.execute(
       [:ex_iec61850, :client, :connection, :closed],
@@ -406,7 +482,16 @@ defmodule ExIEC61850.Mms.IsoMms.Client.MmsClientConnection do
       end
     end
 
-    %{state | iso: nil, state: :closed, pending: %{}, timed_out: MapSet.new()}
+    %{
+      state
+      | iso: nil,
+        state: :closed,
+        pending: %{},
+        timed_out: MapSet.new(),
+        segment_assemblies: %{},
+        stale_sessions: stale_sessions,
+        stale_order: stale_order
+    }
   end
 
   defp rcb_event(state, metadata, result) do
@@ -432,6 +517,8 @@ defmodule ExIEC61850.Mms.IsoMms.Client.MmsClientConnection do
       |> Map.merge(metadata)
     )
   end
+
+  defp handle_mms_pdu(_mms_bin, %{state: s} = state) when s != :connected, do: state
 
   defp handle_mms_pdu(mms_bin, state) do
     with {:ok, %{class: :context_specific, tag: pdu_tag, value: body}, _} <-
@@ -552,27 +639,35 @@ defmodule ExIEC61850.Mms.IsoMms.Client.MmsClientConnection do
           metadata = Map.put(connection_metadata(state), :rpt_id, id)
 
           case Map.get(state.report_handlers, id) do
-            {ref, handler} ->
-              dispatch_report(vals, ref, handler, metadata)
+            %{rcb_ref: ref, session_id: handler_session}
+            when not is_nil(handler_session) and handler_session != state.session_id ->
+              report_disposition(Map.put(metadata, :rcb_reference, ref), :stale_session)
+              state
+
+            %{} = config ->
+              dispatch_report(state, vals, config, metadata)
 
             nil when not global? ->
               report_disposition(metadata, :unknown_rpt_id)
+              state
 
             nil ->
               report_disposition(metadata, :global_only)
+              state
           end
 
         _ ->
           report_disposition(connection_metadata(state), :invalid_report_id)
+          state
       end
     else
-      _ -> report_disposition(connection_metadata(state), :malformed_information_report)
+      _ ->
+        report_disposition(connection_metadata(state), :malformed_information_report)
+        state
     end
-
-    state
   end
 
-  defp dispatch_report(values, ref, handler, metadata) do
+  defp dispatch_report(state, values, %{rcb_ref: ref, handler: handler} = config, metadata) do
     unwrapped =
       Enum.map(values, fn
         {:ok, value} -> value
@@ -588,19 +683,231 @@ defmodule ExIEC61850.Mms.IsoMms.Client.MmsClientConnection do
       metadata |> Map.put(:rcb_reference, ref) |> Map.merge(fields)
     )
 
+    if config.reassemble_segments do
+      handle_segmented_report(state, values, report, config)
+    else
+      invoke_report_handler(handler, values, report)
+      state
+    end
+  end
+
+  defp handle_segmented_report(state, values, report, config) do
+    ref = config.rcb_ref
+    previous = Map.get(state.segment_assemblies, ref)
+    prev_assembly = if previous, do: previous.assembly, else: nil
+
+    case ReportSegments.push(prev_assembly, report, config.segment_limits) do
+      {:complete, complete_report, segment_count} ->
+        if previous && previous.timer, do: Process.cancel_timer(previous.timer)
+        next_state = %{state | segment_assemblies: Map.delete(state.segment_assemblies, ref)}
+
+        emit_segment_telemetry(
+          next_state,
+          ref,
+          complete_report.entry_id,
+          segment_count,
+          :complete,
+          nil
+        )
+
+        invoke_report_handler(config.handler, values, complete_report)
+        next_state
+
+      {:pending, assembly} ->
+        timer =
+          if previous do
+            previous.timer
+          else
+            Process.send_after(
+              self(),
+              {:report_segment_timeout, state.session_id, ref, assembly.ref},
+              config.segment_limits.timeout_ms
+            )
+          end
+
+        emit_segment_telemetry(state, ref, assembly.entry_id, assembly.segments, :pending, nil)
+
+        entry = %{assembly: assembly, timer: timer, error_handler: config.error_handler}
+        %{state | segment_assemblies: Map.put(state.segment_assemblies, ref, entry)}
+
+      {:duplicate, assembly} ->
+        emit_segment_telemetry(state, ref, assembly.entry_id, assembly.segments, :pending, nil)
+        state
+
+      {:error, reason} ->
+        if previous && previous.timer, do: Process.cancel_timer(previous.timer)
+        next_state = %{state | segment_assemblies: Map.delete(state.segment_assemblies, ref)}
+        segments = if prev_assembly, do: prev_assembly.segments, else: 1
+        entry_id = (prev_assembly && prev_assembly.entry_id) || report.entry_id
+
+        emit_segment_telemetry(next_state, ref, entry_id, segments, :error, reason)
+
+        invoke_error_handler(config.error_handler, ref, reason, %{
+          rcb_reference: ref,
+          entry_id: entry_id,
+          segments: segments,
+          session_id: state.session_id
+        })
+
+        next_state
+    end
+  end
+
+  defp invoke_report_handler(handler, values, report) do
     if is_function(handler, 2), do: handler.(values, report), else: handler.(values)
+  end
+
+  defp invoke_error_handler(nil, _ref, _reason, _meta), do: :ok
+  defp invoke_error_handler(fun, _ref, reason, meta) when is_function(fun, 2), do: fun.(reason, meta)
+
+  defp invoke_error_handler(fun, ref, reason, meta) when is_function(fun, 3),
+    do: fun.(ref, reason, meta)
+
+  defp invoke_error_handler({mod, fun, extra}, _ref, reason, meta),
+    do: apply(mod, fun, [reason, meta | extra])
+
+  defp invoke_error_handler(_, _ref, _reason, _meta), do: :ok
+
+  defp emit_segment_telemetry(state, rcb_ref, entry_id, segments, outcome, reason) do
+    Telemetry.execute(
+      [:ex_iec61850, :client, :report, :segment],
+      %{count: 1, segments: segments},
+      connection_metadata(state)
+      |> Map.merge(%{
+        rcb_reference: rcb_ref,
+        entry_id: entry_id,
+        outcome: outcome,
+        reason: reason
+      })
+    )
+  end
+
+  defp build_report_handler_config(ref, handler, opts, session_id) do
+    error_handler = Keyword.get(opts, :error_handler) || Keyword.get(opts, :on_report_error)
+    limit_opts = Keyword.get(opts, :segment_limits, [])
+
+    limit_opts =
+      case Keyword.get(opts, :member_count) do
+        nil -> limit_opts
+        count -> Keyword.put_new(limit_opts, :member_count, count)
+      end
+
+    %{
+      rcb_ref: ref,
+      handler: handler,
+      session_id: session_id,
+      reassemble_segments: Keyword.get(opts, :reassemble_segments, false) == true,
+      segment_limits: ReportSegments.limits(limit_opts),
+      error_handler: error_handler
+    }
+  end
+
+  defp clear_segment_assembly(assemblies, ref) do
+    case Map.pop(assemblies, ref) do
+      {nil, _} ->
+        assemblies
+
+      {%{timer: timer}, rest} ->
+        if timer, do: Process.cancel_timer(timer)
+        rest
+    end
+  end
+
+  defp abort_segment_assemblies(state, reason) do
+    Enum.each(state.segment_assemblies, fn {rcb_ref,
+                                            %{
+                                              assembly: assembly,
+                                              timer: timer,
+                                              error_handler: error_handler
+                                            }} ->
+      if timer, do: Process.cancel_timer(timer)
+
+      emit_segment_telemetry(
+        state,
+        rcb_ref,
+        assembly.entry_id,
+        assembly.segments,
+        :error,
+        reason
+      )
+
+      invoke_error_handler(error_handler, rcb_ref, reason, %{
+        rcb_reference: rcb_ref,
+        entry_id: assembly.entry_id,
+        segments: assembly.segments,
+        session_id: state.session_id
+      })
+    end)
+  end
+
+  defp record_stale_session(%{iso: %{socket: sock} = iso, session_id: session_id} = state) do
+    order = [sock | Enum.reject(state.stale_order, &(&1 == sock))]
+    {keep, drop} = Enum.split(order, @stale_session_limit)
+
+    sessions =
+      state.stale_sessions
+      |> Map.put(sock, {iso, session_id})
+      |> Map.drop(drop)
+
+    {sessions, keep}
+  end
+
+  defp record_stale_session(state), do: {state.stale_sessions, state.stale_order}
+
+  defp handle_stale_socket_data(sock, data, state) do
+    case Map.get(state.stale_sessions, sock) do
+      nil ->
+        state
+
+      {stale_iso, stale_session_id} ->
+        {new_iso, mms_pdus} = IsoClientConnection.feed_bytes(stale_iso, data)
+
+        Enum.each(mms_pdus, fn mms_bin ->
+          report_stale_unconfirmed(mms_bin, stale_session_id, state)
+        end)
+
+        %{state | stale_sessions: Map.put(state.stale_sessions, sock, {new_iso, stale_session_id})}
+    end
+  end
+
+  defp report_stale_unconfirmed(mms_bin, stale_session_id, state) do
+    with {:ok, %{class: :context_specific, tag: 3, value: body}, _} <-
+           BerDecode.decode_tlv(mms_bin) do
+      base =
+        Telemetry.merge_context(state.telemetry_context, %{
+          connection_id: self(),
+          session_id: stale_session_id,
+          transport: if(state.params.tls_options, do: :tls, else: :tcp)
+        })
+
+      metadata =
+        with {:ok, %{tag: 0, value: info_body}, _} <- BerDecode.decode_tlv(body),
+             {:ok, items} <- BerDecode.decode_all(info_body),
+             %{value: res_bytes} <-
+               Enum.find(items, &(&1.class == :context_specific and &1.tag == 0)),
+             [{:ok, %MmsValue{type: :visible_string, value: id}} | _] <-
+               MmsCommonMsg.decode_access_results(res_bytes) do
+          Map.put(base, :rpt_id, id)
+        else
+          _ -> base
+        end
+
+      report_disposition(metadata, :stale_session)
+    else
+      _ -> :ok
+    end
   end
 
   defp report_disposition(metadata, result) do
     Telemetry.execute(
       [:ex_iec61850, :client, :report, :disposition],
       %{count: 1},
-      Map.put(metadata, :result, result)
+      Map.merge(metadata, %{result: result, disposition: result})
     )
   end
 
   defp remove_report_handler(handlers, ref) do
-    Map.reject(handlers, fn {_id, {reference, _handler}} -> reference == ref end)
+    Map.reject(handlers, fn {_id, %{rcb_ref: reference}} -> reference == ref end)
   end
 
   defp decode_service_resp(0, b), do: MmsClientStatus.decode_response(b)

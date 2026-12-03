@@ -14,6 +14,7 @@ defmodule ExIEC61850.Mms.IsoServer.IsoServer do
     :port,
     :tls_options,
     :callbacks,
+    telemetry_context: %{},
     max_connections: 100,
     transport: :gen_tcp,
     running: false,
@@ -49,6 +50,7 @@ defmodule ExIEC61850.Mms.IsoServer.IsoServer do
        %__MODULE__{
          bind_ip: bind_ip,
          tls_options: tls_opts,
+         telemetry_context: Telemetry.normalize_context(Keyword.get(opts, :telemetry_context)),
          max_connections: Keyword.get(opts, :max_connections, 100),
          transport: if(tls_opts, do: :ssl, else: :gen_tcp),
          callbacks: %{
@@ -108,26 +110,35 @@ defmodule ExIEC61850.Mms.IsoServer.IsoServer do
       end
 
     if targets == [] do
-      report_send_result(metadata, state.transport, %{result: :no_target})
+      report_send_result(state.telemetry_context, metadata, state.transport, %{result: :no_target})
     end
 
     Enum.each(targets, fn sock ->
       result = IsoConnection.send_mms_payload(sock, state.transport, mms_pdu)
-      report_send_result(metadata, state.transport, Telemetry.outcome(result))
+
+      report_send_result(
+        state.telemetry_context,
+        metadata,
+        state.transport,
+        Telemetry.outcome(result)
+      )
     end)
 
     {:noreply, state}
   end
 
-  defp report_send_result(nil, _transport, _outcome), do: :ok
+  defp report_send_result(_ctx, nil, _transport, _outcome), do: :ok
 
-  defp report_send_result(metadata, transport, outcome) do
+  defp report_send_result(ctx, metadata, transport, outcome) do
     Telemetry.execute(
       [:ex_iec61850, :server, :report, :send_result],
       %{count: 1},
-      metadata
-      |> Map.put(:transport, if(transport == :ssl, do: :tls, else: :tcp))
-      |> Map.merge(outcome)
+      Telemetry.merge_context(
+        ctx,
+        metadata
+        |> Map.put(:transport, if(transport == :ssl, do: :tls, else: :tcp))
+        |> Map.merge(outcome)
+      )
     )
   end
 
@@ -142,7 +153,11 @@ defmodule ExIEC61850.Mms.IsoServer.IsoServer do
       set_ctrl_proc(sock, state.transport, pid)
       send(pid, :start)
 
-      Telemetry.execute([:ex_iec61850, :server, :connection, :opened], %{count: 1}, %{})
+      Telemetry.execute(
+        [:ex_iec61850, :server, :connection, :opened],
+        %{count: 1},
+        Telemetry.merge_context(state.telemetry_context, %{})
+      )
       invoke_cb(state.callbacks[:on_connection], [:opened, sock])
 
       {:noreply, %{state | clients: Map.put(state.clients, sock, pid)}}
@@ -157,7 +172,11 @@ defmodule ExIEC61850.Mms.IsoServer.IsoServer do
   end
 
   def handle_info({:iso_connection_closed, sock}, state) do
-    Telemetry.execute([:ex_iec61850, :server, :connection, :closed], %{count: 1}, %{})
+    Telemetry.execute(
+      [:ex_iec61850, :server, :connection, :closed],
+      %{count: 1},
+      Telemetry.merge_context(state.telemetry_context, %{})
+    )
     invoke_cb(state.callbacks[:on_connection], [:closed, sock])
 
     {:noreply, %{state | clients: Map.delete(state.clients, sock)}}

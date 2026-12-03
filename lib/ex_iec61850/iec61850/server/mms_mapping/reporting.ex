@@ -33,11 +33,14 @@ defmodule ExIEC61850.IEC61850.Server.MmsMapping.Reporting do
       entry_id: <<0::64>>,
       resv_tms: 0,
       buffer: [],
-      next_entry_seq: 1
+      next_entry_seq: 1,
+      telemetry_context: %{}
     ]
   end
 
-  def init_from_model(%IedModel{} = model) do
+  def init_from_model(%IedModel{} = model, telemetry_context \\ %{}) do
+    ctx = Telemetry.normalize_context(telemetry_context)
+
     for ld <- model.logical_devices,
         ln <- ld.logical_nodes,
         %ReportControlBlock{} = rcb <- ln.rcbs,
@@ -59,7 +62,8 @@ defmodule ExIEC61850.IEC61850.Server.MmsMapping.Reporting do
          trg_ops: rcb.trg_ops,
          opt_flds: rcb.options,
          buf_tm: rcb.buf_time,
-         intg_pd: rcb.intg_pd
+         intg_pd: rcb.intg_pd,
+         telemetry_context: ctx
        }}
     end
   end
@@ -119,10 +123,14 @@ defmodule ExIEC61850.IEC61850.Server.MmsMapping.Reporting do
             else
               {upd, rpt} = build_report(inst, ds, idxs, bit, values)
 
-              Telemetry.execute([:ex_iec61850, :server, :report, :sent], %{count: 1}, %{
-                rcb_ref: ref,
-                reason: reason
-              })
+              Telemetry.execute(
+                [:ex_iec61850, :server, :report, :sent],
+                %{count: 1},
+                Telemetry.merge_context(inst.telemetry_context, %{
+                  rcb_ref: ref,
+                  reason: reason
+                })
+              )
 
               reports =
                 if upd.rpt_ena,
@@ -286,7 +294,10 @@ defmodule ExIEC61850.IEC61850.Server.MmsMapping.Reporting do
     Telemetry.execute(
       [:ex_iec61850, :server, :report, event],
       measurements,
-      Map.merge(%{rcb_ref: inst.rcb_ref, rpt_id: inst.rpt_id, buffered: inst.buffered?}, metadata)
+      Telemetry.merge_context(
+        inst.telemetry_context,
+        Map.merge(%{rcb_ref: inst.rcb_ref, rpt_id: inst.rpt_id, buffered: inst.buffered?}, metadata)
+      )
     )
   end
 

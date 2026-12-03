@@ -52,6 +52,10 @@ defmodule ExIEC61850.IEC61850.Client.ReconnectWorker do
   @spec connected?(GenServer.server()) :: boolean()
   def connected?(worker), do: GenServer.call(worker, :connected?)
 
+  @doc "Returns the active `session_id` of the underlying `IedConnection`."
+  @spec session_id(GenServer.server()) :: term()
+  def session_id(worker), do: GenServer.call(worker, :session_id)
+
   @doc false
   def notify_closed(reason, worker_pid), do: send(worker_pid, {:ied_disconnected, reason})
 
@@ -77,7 +81,11 @@ defmodule ExIEC61850.IEC61850.Client.ReconnectWorker do
       tls_options: tls
     }
 
-    {:ok, conn} = IedConnection.create(params: params)
+    {:ok, conn} =
+      IedConnection.create(
+        params: params,
+        telemetry_context: Keyword.get(opts, :telemetry_context)
+      )
 
     :ok =
       IedConnection.install_connection_closed_handler(
@@ -103,12 +111,14 @@ defmodule ExIEC61850.IEC61850.Client.ReconnectWorker do
   @impl true
   def handle_call(:get_connection, _from, state), do: {:reply, state.conn, state}
   def handle_call(:connected?, _from, state), do: {:reply, state.connected?, state}
+  def handle_call(:session_id, _from, state), do: {:reply, IedConnection.session_id(state.conn), state}
 
   @impl true
   def handle_info(:attempt_connect, state) do
     case IedConnection.connect(state.conn, state.host, state.port) do
       :ok ->
-        invoke_cb(state.on_connected, [state.conn])
+        session_id = IedConnection.session_id(state.conn)
+        invoke_on_connected(state.on_connected, state.conn, session_id)
 
         {:noreply,
          %{
@@ -171,6 +181,22 @@ defmodule ExIEC61850.IEC61850.Client.ReconnectWorker do
 
     timer
   end
+
+  defp invoke_on_connected(fun, conn, session_id) when is_function(fun, 2),
+    do: fun.(conn, session_id)
+
+  defp invoke_on_connected(fun, conn, _session_id) when is_function(fun, 1),
+    do: fun.(conn)
+
+  defp invoke_on_connected({mod, fun, extra}, conn, session_id) do
+    if function_exported?(mod, fun, length(extra) + 2) do
+      apply(mod, fun, [conn, session_id | extra])
+    else
+      apply(mod, fun, [conn | extra])
+    end
+  end
+
+  defp invoke_on_connected(_, _, _), do: :ok
 
   defp invoke_cb({mod, fun, extra}, args), do: apply(mod, fun, args ++ extra)
   defp invoke_cb(fun, args) when is_function(fun), do: apply(fun, args)

@@ -66,15 +66,20 @@ defmodule ExIEC61850.IEC61850.Server.MmsMapping.Control do
     end
   end
 
-  def handle_write(controls, do_ref, svc_attr, %MmsValue{} = payload, cid) do
+  def handle_write(controls, do_ref, svc_attr, %MmsValue{} = payload, cid, telemetry_context \\ %{}) do
     case Map.get(controls, do_ref) do
-      nil -> {{:error, 10}, controls, []}
-      %ControlObject{ctl_model: :status_only} -> {{:error, 9}, controls, []}
-      %ControlObject{} = ctl -> do_write(expire(ctl), controls, do_ref, svc_attr, payload, cid)
+      nil ->
+        {{:error, 10}, controls, []}
+
+      %ControlObject{ctl_model: :status_only} ->
+        {{:error, 9}, controls, []}
+
+      %ControlObject{} = ctl ->
+        do_write(expire(ctl), controls, do_ref, svc_attr, payload, cid, telemetry_context)
     end
   end
 
-  defp do_write(ctl, controls, do_ref, "SBOw", payload, cid) do
+  defp do_write(ctl, controls, do_ref, "SBOw", payload, cid, _ctx) do
     if ctl.ctl_model in [:sbo_normal, :sbo_enhanced] do
       val = extract_val(payload)
       t? = extract_test(payload)
@@ -100,7 +105,7 @@ defmodule ExIEC61850.IEC61850.Server.MmsMapping.Control do
     end
   end
 
-  defp do_write(ctl, controls, do_ref, "Oper", payload, cid) do
+  defp do_write(ctl, controls, do_ref, "Oper", payload, cid, ctx) do
     val = extract_val(payload)
     t? = extract_test(payload)
     sbo? = ctl.ctl_model in [:sbo_normal, :sbo_enhanced]
@@ -126,10 +131,14 @@ defmodule ExIEC61850.IEC61850.Server.MmsMapping.Control do
             do: ctl.control_handler.(do_ref, val, t?),
             else: :ok
 
-        Telemetry.execute([:ex_iec61850, :server, :control, :executed], %{count: 1}, %{
-          object_reference: do_ref,
-          result: res
-        })
+        Telemetry.execute(
+          [:ex_iec61850, :server, :control, :executed],
+          %{count: 1},
+          Telemetry.merge_context(ctx, %{
+            object_reference: do_ref,
+            result: res
+          })
+        )
 
         upd = %{ctl | state: :unselected, selected_by: nil}
 
@@ -152,13 +161,13 @@ defmodule ExIEC61850.IEC61850.Server.MmsMapping.Control do
     end
   end
 
-  defp do_write(ctl, controls, do_ref, "Cancel", _payload, cid) do
+  defp do_write(ctl, controls, do_ref, "Cancel", _payload, cid, _ctx) do
     if ctl.state == :selected and ctl.selected_by == cid,
       do: {:ok, Map.put(controls, do_ref, %{ctl | state: :unselected, selected_by: nil}), []},
       else: {{:error, 9}, controls, []}
   end
 
-  defp do_write(_, controls, _, _, _, _), do: {{:error, 9}, controls, []}
+  defp do_write(_, controls, _, _, _, _, _), do: {{:error, 9}, controls, []}
 
   defp expire(%ControlObject{state: :selected} = c),
     do:

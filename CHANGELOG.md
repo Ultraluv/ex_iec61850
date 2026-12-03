@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.4
+
+### Added
+
+- Built-in bounded BRCB segmented report reassembly (`ExIEC61850.IEC61850.Client.ReportSegments`) via optional `reassemble_segments: true`, `segment_limits`, `member_count`, and `error_handler` on `IedConnection.install_report_handler/5`, plus `[:ex_iec61850, :client, :report, :segment]` telemetry.
+- Stable `session_id/1` API on `IedConnection`, `MmsClientConnection`, and `ReconnectWorker`, optional 2-arity `on_connected(conn, session_id)` callback, and stale-session report isolation with `disposition: :stale_session` on `[:ex_iec61850, :client, :report, :disposition]`.
+- Optional `telemetry_context` metadata passthrough across client and server APIs without allowing caller context to overwrite native library keys.
+
+### Fixed
+
+- Enforced `IedServerConfig` `enable_file_service: false` and `enable_dynamic_data_set_service: false` flags in `MmsServer`, returning MMS `ConfirmedError` when disabled while keeping reads and static URCB/BRCB reporting unaffected.
+
 ## 0.1.3
 
 ### Added

@@ -9,7 +9,7 @@ Add `ex_iec61850` to your `mix.exs` dependencies. It depends on `:telemetry ~> 1
 ```elixir
 def deps do
   [
-    {:ex_iec61850, "~> 0.1.3"}
+    {:ex_iec61850, "~> 0.1.4"}
   ]
 end
 ```
@@ -45,7 +45,7 @@ end
 | MMS Client Services | `ExIEC61850.Mms.IsoMms.Client.*` (11 service modules) |
 | MMS Server Services | `ExIEC61850.Mms.IsoMms.Server.*` (12 service modules) |
 | IEC 61850 Common Types | `ExIEC61850.IEC61850.Common.*` |
-| IEC 61850 Client | `ExIEC61850.IEC61850.Client.{IedConnection, ClientControl, ClientReport, ClientReportControl, ClientGooseControl, ClientSvControl, ClientDataSet}` |
+| IEC 61850 Client | `ExIEC61850.IEC61850.Client.{IedConnection, ReconnectWorker, ClientControl, ClientReport, ClientReportControl, ReportSegments, ClientGooseControl, ClientSvControl, ClientDataSet}` |
 | Data Model & 36 CDCs | `ExIEC61850.IEC61850.Server.Model.{Model, DynamicModel, Cdc, ConfigFileParser, SclParser}` |
 | MMS Mapping / Control / Reporting | `ExIEC61850.IEC61850.Server.MmsMapping.{MmsMapping, Control, Reporting, MmsGoose, MmsSv}` |
 | IED Server | `ExIEC61850.IEC61850.Server.Impl.{IedServer, IedServerConfig}` |
@@ -71,7 +71,7 @@ Use `ExIEC61850.Telemetry.events/0` to list emitted events. All paths below begi
 | `[:client, :reconnect, :scheduled]` | Retry attempt, backoff delay in milliseconds, and the preceding failure reason. |
 | `[:mms, :request, :stop]`, `[:mms, :response, :unmatched]` | Request duration and outcome, access or service error codes when available, and late or unknown invoke IDs. |
 | `[:client, :rcb, :result]` | RCB reads, writes by attribute, and report handler registration or removal, including `RptID` conflicts. |
-| `[:client, :report, :received]`, `[:client, :report, :disposition]` | One event per registered report even with both callbacks enabled, plus malformed or unregistered report outcomes. Decoded optional headers and member failure counts are included when available. |
+| `[:client, :report, :received]`, `[:client, :report, :disposition]`, `[:client, :report, :segment]` | One event per registered report even with both callbacks enabled, stale-session / unregistered report dispositions (`disposition: :stale_session`), and bounded BRCB segment reassembly progress/outcomes (`:pending`, `:complete`, `:timeout`, `:error`) without leaking raw payload values. |
 | `[:server, :report, :generated]`, `[:server, :report, :buffered]`, `[:server, :report, :evicted]` | Report generation, BRCB buffer admission, and eviction. |
 | `[:server, :report, :replay_selected]`, `[:server, :report, :cursor]`, `[:server, :report, :buffer_cleared]`, `[:server, :report, :send_result]` | Replay selection, cursor outcome, buffer clearing, and local socket send result. |
 
@@ -83,6 +83,13 @@ the pending requests. Its late response can be reported separately.
 The legacy `[:server, :report, :sent]` event still records generation after an attribute
 update. Use `[:server, :report, :send_result]` to measure acceptance by the local TCP/TLS
 socket and `:replay_id` to associate those results with the selected replay batch.
+
+### Client Reliability & Server Security Options
+
+- **Bounded BRCB Segment Reassembly**: Pass `reassemble_segments: true` (with optional `segment_limits: [max_segments: 64, max_members: 4096, max_bytes: 262_144, timeout_ms: 5_000]`, `member_count:`, and `error_handler: fn reason, meta -> ... end`) to `IedConnection.install_report_handler/5`.
+- **Session Isolation**: Retrieve the active session reference via `IedConnection.session_id/1` or `ReconnectWorker.session_id/1`, or pass a 2-arity `on_connected: fn conn, session_id -> ... end` callback to `ReconnectWorker`. Late reports from closed or replaced sessions are dropped and reported with `disposition: :stale_session`.
+- **Service Disable Flags**: `IedServerConfig.create(enable_file_service: false, enable_dynamic_data_set_service: false)` is enforced in `MmsServer`, rejecting MMS file and dynamic dataset write requests with a confirmed error while leaving reads and static reports unaffected.
+- **Telemetry Context**: Pass optional `telemetry_context: %{...}` (flat scalar map) to `ExIEC61850.connect/3`, `IedConnection.create/1`, `ReconnectWorker.start_link/1`, `IedServer.create/2`, or `ExIEC61850.start_server/2`. Native library metadata keys are never overwritten by caller context.
 
 ## Running Tests, Fuzzing, Demos & Examples
 

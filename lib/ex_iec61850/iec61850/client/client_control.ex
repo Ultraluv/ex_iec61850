@@ -3,6 +3,7 @@ defmodule ExIEC61850.IEC61850.Client.ClientControl do
 
   alias ExIEC61850.IEC61850.Client.IedConnection
   alias ExIEC61850.IEC61850.Common.{ControlModel, Timestamp}
+  alias ExIEC61850.Mms.IsoMms.Client.MmsClientConnection
   alias ExIEC61850.Mms.IsoMms.Common.MmsValue
   alias ExIEC61850.Telemetry
 
@@ -40,9 +41,13 @@ defmodule ExIEC61850.IEC61850.Client.ClientControl do
   def set_synchro_check(%__MODULE__{} = ctl, c?), do: %{ctl | synchro_check: c?}
 
   def select(%__MODULE__{} = ctl) do
-    Telemetry.execute([:ex_iec61850, :client, :control, :select], %{count: 1}, %{
-      object_reference: ctl.object_reference
-    })
+    ctx = MmsClientConnection.get_telemetry_context(ctl.connection)
+
+    Telemetry.execute(
+      [:ex_iec61850, :client, :control, :select],
+      %{count: 1},
+      Telemetry.merge_context(ctx, %{object_reference: ctl.object_reference})
+    )
 
     case IedConnection.read_object(ctl.connection, "#{ctl.object_reference}.SBO", :co) do
       {:ok, _} -> {:ok, true}
@@ -51,9 +56,13 @@ defmodule ExIEC61850.IEC61850.Client.ClientControl do
   end
 
   def select_with_value(%__MODULE__{} = ctl, %MmsValue{} = val) do
-    Telemetry.execute([:ex_iec61850, :client, :control, :select], %{count: 1}, %{
-      object_reference: ctl.object_reference
-    })
+    ctx = MmsClientConnection.get_telemetry_context(ctl.connection)
+
+    Telemetry.execute(
+      [:ex_iec61850, :client, :control, :select],
+      %{count: 1},
+      Telemetry.merge_context(ctx, %{object_reference: ctl.object_reference})
+    )
 
     case IedConnection.write_object(
            ctl.connection,
@@ -67,10 +76,16 @@ defmodule ExIEC61850.IEC61850.Client.ClientControl do
   end
 
   def operate(%__MODULE__{} = ctl, %MmsValue{} = val, oper_time \\ 0) do
-    Telemetry.execute([:ex_iec61850, :client, :control, :operate], %{count: 1}, %{
-      object_reference: ctl.object_reference,
-      ctl_num: ctl.ctl_num
-    })
+    ctx = MmsClientConnection.get_telemetry_context(ctl.connection)
+
+    Telemetry.execute(
+      [:ex_iec61850, :client, :control, :operate],
+      %{count: 1},
+      Telemetry.merge_context(ctx, %{
+        object_reference: ctl.object_reference,
+        ctl_num: ctl.ctl_num
+      })
+    )
 
     IedConnection.write_object(
       ctl.connection,
@@ -81,9 +96,13 @@ defmodule ExIEC61850.IEC61850.Client.ClientControl do
   end
 
   def cancel(%__MODULE__{} = ctl) do
-    Telemetry.execute([:ex_iec61850, :client, :control, :cancel], %{count: 1}, %{
-      object_reference: ctl.object_reference
-    })
+    ctx = MmsClientConnection.get_telemetry_context(ctl.connection)
+
+    Telemetry.execute(
+      [:ex_iec61850, :client, :control, :cancel],
+      %{count: 1},
+      Telemetry.merge_context(ctx, %{object_reference: ctl.object_reference})
+    )
 
     IedConnection.write_object(
       ctl.connection,
