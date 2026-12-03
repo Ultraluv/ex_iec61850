@@ -28,6 +28,7 @@ defmodule ExIEC61850.Mms.IsoMms.Server.MmsServer do
 
     IsoServer.start_link(
       tls_options: Keyword.get(opts, :tls_options),
+      bind_ip: Keyword.get(opts, :bind_ip),
       authenticator: Keyword.get(opts, :authenticator),
       max_connections: Keyword.get(opts, :max_connections, 100),
       on_connection: Keyword.get(opts, :connection_handler),

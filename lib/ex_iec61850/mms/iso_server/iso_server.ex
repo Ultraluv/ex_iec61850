@@ -10,6 +10,7 @@ defmodule ExIEC61850.Mms.IsoServer.IsoServer do
 
   defstruct [
     :listen_socket,
+    :bind_ip,
     :port,
     :tls_options,
     :callbacks,
@@ -19,7 +20,16 @@ defmodule ExIEC61850.Mms.IsoServer.IsoServer do
     clients: %{}
   ]
 
-  def start_link(opts \\ []), do: GenServer.start_link(__MODULE__, opts)
+  def start_link(opts \\ []) do
+    bind_ip = Keyword.get(opts, :bind_ip)
+
+    if is_nil(bind_ip) or :inet.is_ipv4_address(bind_ip) do
+      GenServer.start_link(__MODULE__, opts)
+    else
+      {:error, :invalid_bind_ip}
+    end
+  end
+
   def start_listening(pid, port \\ 102), do: GenServer.call(pid, {:start, port})
   def stop_listening(pid), do: GenServer.call(pid, :stop)
   def is_running(pid), do: GenServer.call(pid, :is_running)
@@ -32,28 +42,40 @@ defmodule ExIEC61850.Mms.IsoServer.IsoServer do
   def init(opts) do
     tls_opts = Keyword.get(opts, :tls_options)
 
-    {:ok,
-     %__MODULE__{
-       tls_options: tls_opts,
-       max_connections: Keyword.get(opts, :max_connections, 100),
-       transport: if(tls_opts, do: :ssl, else: :gen_tcp),
-       callbacks: %{
-         authenticator: Keyword.get(opts, :authenticator),
-         on_associate: Keyword.fetch!(opts, :on_associate),
-         on_message: Keyword.fetch!(opts, :on_message),
-         on_connection: Keyword.get(opts, :on_connection)
-       }
-     }}
+    bind_ip = Keyword.get(opts, :bind_ip)
+
+    if is_nil(bind_ip) or :inet.is_ipv4_address(bind_ip) do
+      {:ok,
+       %__MODULE__{
+         bind_ip: bind_ip,
+         tls_options: tls_opts,
+         max_connections: Keyword.get(opts, :max_connections, 100),
+         transport: if(tls_opts, do: :ssl, else: :gen_tcp),
+         callbacks: %{
+           authenticator: Keyword.get(opts, :authenticator),
+           on_associate: Keyword.fetch!(opts, :on_associate),
+           on_message: Keyword.fetch!(opts, :on_message),
+           on_connection: Keyword.get(opts, :on_connection)
+         }
+       }}
+    else
+      {:stop, :invalid_bind_ip}
+    end
   end
 
   @impl true
   def handle_call({:start, port}, _from, state) do
     base_opts = [:binary, active: false, reuseaddr: true, packet: :raw]
 
-    res =
-      if state.transport == :ssl,
-        do: :ssl.listen(port, base_opts ++ (state.tls_options || [])),
-        else: :gen_tcp.listen(port, base_opts)
+    transport_opts = state.tls_options || []
+
+    listen_opts =
+      case state.bind_ip do
+        nil -> base_opts ++ transport_opts
+        ip -> base_opts ++ [{:ip, ip} | List.keydelete(transport_opts, :ip, 0)]
+      end
+
+    res = state.transport.listen(port, listen_opts)
 
     case res do
       {:ok, listen_sock} ->

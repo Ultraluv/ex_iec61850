@@ -27,7 +27,7 @@ defmodule ExIEC61850 do
 
   @doc "Returns the current `ExIEC61850` package version string."
   @spec version() :: String.t()
-  def version, do: "0.1.1"
+  def version, do: "0.1.3"
 
   # ---------------------------------------------------------------------------
   # Client Facade
@@ -109,6 +109,7 @@ defmodule ExIEC61850 do
 
   ## Options
   - `:port` - TCP/TLS listening port (default `102`)
+  - `:bind_ip` - Optional IPv4 address tuple (e.g. `{127, 0, 0, 1}`) to restrict listening
   - `:config` - Optional `%IedServerConfig{}` struct
   - `:tls` / `:tls_options` - Erlang `:ssl` server options list
   - `:authenticator` - `fn password -> boolean() end` or `{mod, fun, args}`

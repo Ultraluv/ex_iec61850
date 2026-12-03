@@ -40,13 +40,23 @@ defmodule ExIEC61850.IEC61850.Server.Impl.IedServer do
     locked?: false
   ]
 
+  @doc """
+  Creates an IED server. Pass `:bind_ip` as an IPv4 tuple to restrict TCP or TLS
+  listening to that address. Omitting it preserves the existing listener defaults.
+  """
   def create(model, opts \\ [])
 
   def create(%IedModel{} = model, %IedServerConfig{} = cfg),
     do: create(model, config: cfg)
 
   def create(%IedModel{} = model, opts) when is_list(opts) do
-    GenServer.start_link(__MODULE__, {model, opts}, Keyword.take(opts, [:name]))
+    bind_ip = Keyword.get(opts, :bind_ip)
+
+    if is_nil(bind_ip) or :inet.is_ipv4_address(bind_ip) do
+      GenServer.start_link(__MODULE__, {model, opts}, Keyword.take(opts, [:name]))
+    else
+      {:error, :invalid_bind_ip}
+    end
   end
 
   def start_link({%IedModel{} = model, opts}), do: create(model, opts)
@@ -132,30 +142,33 @@ defmodule ExIEC61850.IEC61850.Server.Impl.IedServer do
     Enum.each(values, fn {k, v} -> :ets.insert(ets_table, {{:val, k}, v}) end)
     Enum.each(mms_index, fn {k, v} -> :ets.insert(ets_table, {{:idx, k}, v}) end)
 
-    {:ok, mms_server} =
-      MmsServer.create(
-        tls_options: tls_options,
-        authenticator: authenticator,
-        max_connections: cfg.max_mms_connections,
-        ets_table: ets_table,
-        ied_server: me,
-        connection_handler: {__MODULE__, :notify_connection, [me]}
-      )
-
-    {:ok,
-     %__MODULE__{
-       model: model,
-       mms_server: mms_server,
-       config: cfg,
-       ets_table: ets_table,
-       file_server: MmsFileService.new(file_opts),
-       log_storage: log_storage,
-       values: values,
-       mms_index: mms_index,
-       controls: Control.init_from_model(model),
-       rcbs: Reporting.init_from_model(model),
-       sgcbs: MmsMapping.init_sgcbs(model)
-     }}
+    with {:ok, mms_server} <-
+           MmsServer.create(
+             tls_options: tls_options,
+             bind_ip: Keyword.get(opts, :bind_ip),
+             authenticator: authenticator,
+             max_connections: cfg.max_mms_connections,
+             ets_table: ets_table,
+             ied_server: me,
+             connection_handler: {__MODULE__, :notify_connection, [me]}
+           ) do
+      {:ok,
+       %__MODULE__{
+         model: model,
+         mms_server: mms_server,
+         config: cfg,
+         ets_table: ets_table,
+         file_server: MmsFileService.new(file_opts),
+         log_storage: log_storage,
+         values: values,
+         mms_index: mms_index,
+         controls: Control.init_from_model(model),
+         rcbs: Reporting.init_from_model(model),
+         sgcbs: MmsMapping.init_sgcbs(model)
+       }}
+    else
+      {:error, reason} -> {:stop, reason}
+    end
   end
 
   @impl true

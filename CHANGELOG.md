@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.3
+
+### Added
+
+- Optional `:bind_ip` IPv4 tuple option on `ExIEC61850.IEC61850.Server.Impl.IedServer.create/2` and `ExIEC61850.start_server/2` to bind TCP/TLS MMS listeners to a specific IPv4 interface while preserving existing default listening behavior when omitted.
+- Validation in `IsoServer` returning `{:error, :invalid_bind_ip}` when `:bind_ip` is not `nil` or a valid IPv4 tuple.
+
 ## 0.1.1
 
 ### Added

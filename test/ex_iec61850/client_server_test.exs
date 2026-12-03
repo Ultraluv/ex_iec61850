@@ -38,6 +38,63 @@ defmodule ExIEC61850.ClientServerTest do
     %{model | logical_devices: [%{ld | logical_nodes: [ln]}]}
   end
 
+  defp free_ephemeral_port(opts \\ []) do
+    {:ok, probe} = :gen_tcp.listen(0, opts)
+    {:ok, port} = :inet.port(probe)
+    :ok = :gen_tcp.close(probe)
+    port
+  end
+
+  test "legacy server calls still listen on all IPv4 interfaces" do
+    port = free_ephemeral_port()
+
+    {:ok, server} = IedServer.create(build_test_model())
+    assert :ok = IedServer.start(server, port)
+    {:ok, client} = IedConnection.create()
+    assert :ok = IedConnection.connect(client, "127.0.0.2", port)
+    assert {:ok, ["simpleIOGenericIO"]} = IedConnection.get_logical_device_list(client)
+    assert :ok = IedConnection.close(client)
+    assert :ok = IedServer.stop(server)
+  end
+
+  test "bind_ip restricts TCP listening to the specified IPv4 address" do
+    port = free_ephemeral_port(ip: {127, 0, 0, 1})
+
+    {:ok, server} = IedServer.create(build_test_model(), bind_ip: {127, 0, 0, 1})
+    assert :ok = IedServer.start(server, port)
+
+    {:ok, client} = IedConnection.create()
+    assert :ok = IedConnection.connect(client, "127.0.0.1", port)
+    assert {:ok, ["simpleIOGenericIO"]} = IedConnection.get_logical_device_list(client)
+    assert :ok = IedConnection.close(client)
+
+    {:ok, other_client} = IedConnection.create()
+    assert {:error, _reason} = IedConnection.connect(other_client, "127.0.0.2", port)
+    assert :ok = IedConnection.close(other_client)
+
+    assert :ok = IedServer.stop(server)
+  end
+
+  test "bind_ip option works through ExIEC61850.start_server/2" do
+    port = free_ephemeral_port(ip: {127, 0, 0, 1})
+
+    {:ok, server} =
+      ExIEC61850.start_server(build_test_model(), port: port, bind_ip: {127, 0, 0, 1})
+
+    {:ok, conn} = ExIEC61850.connect("127.0.0.1", port)
+    assert {:ok, ["simpleIOGenericIO"]} = ExIEC61850.logical_devices(conn)
+    assert :ok = ExIEC61850.disconnect(conn)
+    assert :ok = ExIEC61850.stop_server(server)
+  end
+
+  test "create rejects invalid bind_ip values" do
+    model = build_test_model()
+
+    assert {:error, :invalid_bind_ip} = IedServer.create(model, bind_ip: "127.0.0.1")
+    assert {:error, :invalid_bind_ip} = IedServer.create(model, bind_ip: {0, 0, 0, 0, 0, 0, 0, 1})
+    assert {:error, :invalid_bind_ip} = IedServer.create(model, bind_ip: :invalid)
+  end
+
   test "end-to-end directory, read/write, dataset, reporting, control, and async API" do
     {:ok, server} = IedServer.create(build_test_model())
     assert :ok = IedServer.start(server, 10102)
